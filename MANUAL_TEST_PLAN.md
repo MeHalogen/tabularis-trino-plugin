@@ -133,10 +133,10 @@ catalog while `m.n` comes from the memory catalog.
 
 ### Query diagnostics
 
-Run a successful statement through the plugin's JSON-RPC interface:
+Run a successful statement through the plugin's JSON-RPC interface. The helper keeps the plugin's stdin open until it receives the response; sending EOF earlier requests shutdown:
 
 ```sh
-printf '%s\n' '{"jsonrpc":"2.0","id":21,"method":"execute_query","params":{"params":{"driver":"trino","host":"127.0.0.1","port":5432,"database":"memory","username":"tester","password":null,"ssl_mode":"disable"},"schema":"demo","query":"SELECT count(*) FROM many_rows"}}' | cargo run --quiet --bin trino-plugin
+printf '%s\n' '{"jsonrpc":"2.0","id":21,"method":"execute_query","params":{"params":{"driver":"trino","host":"127.0.0.1","port":5432,"database":"memory","username":"tester","password":null,"ssl_mode":"disable"},"schema":"demo","query":"SELECT count(*) FROM many_rows"}}' | python3 scripts/rpc-once.py cargo run --quiet --bin trino-plugin
 ```
 
 Expected: the response includes `result.query_info` with a Trino `query_id`,
@@ -205,7 +205,7 @@ This checks the plugin's explicit `offset` support independently of the grid.
 Run from the repository root while the fixture is up:
 
 ```sh
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"execute_query","params":{"params":{"driver":"trino","host":"127.0.0.1","port":5432,"database":"memory","username":"tester","password":null,"ssl_mode":null},"schema":"demo","query":"SELECT n FROM many_rows ORDER BY n","limit":5,"offset":10}}' | cargo run --quiet --bin trino-plugin
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"execute_query","params":{"params":{"driver":"trino","host":"127.0.0.1","port":5432,"database":"memory","username":"tester","password":null,"ssl_mode":null},"schema":"demo","query":"SELECT n FROM many_rows ORDER BY n","limit":5,"offset":10}}' | python3 scripts/rpc-once.py cargo run --quiet --bin trino-plugin
 ```
 
 Expected: a JSON-RPC success response with rows `n = 11` through `n = 15`,

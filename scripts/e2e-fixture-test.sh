@@ -73,7 +73,7 @@ params["params"] = connection
 print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
 PY
 )" || return 1
-  printf '%s\n' "$request" | "$PLUGIN_BIN"
+  printf '%s\n' "$request" | python3 scripts/rpc-once.py "$PLUGIN_BIN"
 }
 
 check_rpc_contains() {
