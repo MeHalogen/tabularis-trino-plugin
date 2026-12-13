@@ -1897,6 +1897,83 @@ fn paginated_query_stops_after_the_page_and_releases_the_trino_query() {
 }
 
 #[test]
+fn early_paging_retries_a_transient_delete_without_fetching_more_rows() {
+    for (status, reason) in [(204, "No Content"), (404, "Not Found")] {
+        let requests = run_early_page_with_cleanup(vec![
+            MockResponse::raw(
+                "DELETE",
+                "/v1/statement/q/1",
+                503,
+                "Service Unavailable",
+                "",
+            ),
+            MockResponse::raw("DELETE", "/v1/statement/q/1", status, reason, ""),
+        ]);
+        assert_eq!(requests.len(), 3);
+    }
+}
+
+#[test]
+fn early_paging_limits_retries_when_delete_keeps_failing() {
+    let requests = run_early_page_with_cleanup(
+        (0..3)
+            .map(|_| {
+                MockResponse::raw(
+                    "DELETE",
+                    "/v1/statement/q/1",
+                    503,
+                    "Service Unavailable",
+                    "",
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn early_paging_does_not_retry_delete_before_a_long_retry_after() {
+    let requests = run_early_page_with_cleanup(vec![MockResponse::raw(
+        "DELETE",
+        "/v1/statement/q/1",
+        503,
+        "Service Unavailable",
+        "",
+    )
+    .with_header("Retry-After", "30")]);
+    assert_eq!(requests.len(), 2);
+}
+
+fn run_early_page_with_cleanup(mut cleanup: Vec<MockResponse>) -> Vec<String> {
+    cleanup.insert(
+        0,
+        MockResponse::json(
+            "POST",
+            "/v1/statement",
+            json!({"id": "q", "columns": [{"name": "n", "type": "bigint"}],
+               "data": [[1], [2]], "nextUri": "/v1/statement/q/1"}),
+        ),
+    );
+    let server = MockServer::start(cleanup);
+    let response = query_handler::execute_query(
+        json!(40),
+        &paged_query_params(&server.address, "SELECT n FROM big ORDER BY n", 1, 1),
+    );
+    let result = &response["result"];
+    assert_eq!(result["rows"], json!([[1]]), "{response}");
+    assert_eq!(result["pagination"]["has_more"], true);
+    assert_eq!(result["query_info"]["fetch_stopped_early"], true);
+    // A missing request must fail the test rather than hang on the mock accept.
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done_tx.send(server.finish());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("expected cleanup requests")
+}
+
+#[test]
 fn windowed_collection_retains_only_rows_inside_the_window() {
     let server = MockServer::start(vec![
         MockResponse::json(
