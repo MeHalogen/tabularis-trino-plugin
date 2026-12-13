@@ -318,6 +318,7 @@ pub fn get_routine_definition(id: Value, _params: &Value) -> Value {
 fn all_columns_by_table(
     request_params: &Value,
     requested_tables: Option<&[String]>,
+    base_tables_only: bool,
 ) -> Result<std::collections::BTreeMap<String, Vec<Value>>, crate::error::PluginError> {
     let schema =
         selected_schema(request_params).map_err(crate::error::PluginError::invalid_params)?;
@@ -340,12 +341,22 @@ fn all_columns_by_table(
                 .join(", ")
         )
     });
+    let schema_literal = sql_string_literal(schema);
+    let relation_filter = if base_tables_only {
+        // Keep snapshot membership consistent with get_tables. A view's
+        // columns remain available from the column and view metadata APIs.
+        format!(
+            " AND table_name IN (SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = {schema_literal} AND table_type = 'BASE TABLE')"
+        )
+    } else {
+        String::new()
+    };
     let sql = format!(
         "SELECT table_name, column_name, data_type, is_nullable, column_default \
          FROM information_schema.columns \
-         WHERE table_schema = {}{table_filter} \
-         ORDER BY table_name, ordinal_position",
-        sql_string_literal(schema)
+         WHERE table_schema = {schema_literal}{table_filter}{relation_filter} \
+         ORDER BY table_name, ordinal_position"
     );
     let mut client = connect_client(request_params)?;
     let result = client.run_query_with_schema(&sql, Some(schema))?;
@@ -392,7 +403,7 @@ fn all_columns_by_table(
 }
 
 pub fn get_schema_snapshot(id: Value, request_params: &Value) -> Value {
-    match all_columns_by_table(request_params, None) {
+    match all_columns_by_table(request_params, None, true) {
         Ok(tables) => ok_response(
             id,
             json!(tables
@@ -419,7 +430,7 @@ pub fn get_all_columns_batch(id: Value, request_params: &Value) -> Value {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         });
-    match all_columns_by_table(request_params, requested_tables.as_deref()) {
+    match all_columns_by_table(request_params, requested_tables.as_deref(), false) {
         Ok(tables) => ok_response(id, json!(tables)),
         Err(error) => error_response(id, error.code, &error.message),
     }

@@ -805,6 +805,63 @@ fn schema_snapshot_returns_tables_and_columns_from_selected_catalog_and_schema()
     assert!(request.contains("where table_schema = 'demo'"));
 }
 
+// The trace-driven coordinator applies only the snapshot's base-table predicate.
+// Without it, information_schema.columns supplies both table and view columns.
+fn snapshot_columns_coordinator(table_rows: Vec<Value>, view_rows: Vec<Value>) -> MockServer {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind snapshot coordinator");
+    let address = listener
+        .local_addr()
+        .expect("coordinator address")
+        .to_string();
+    let task = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept snapshot query");
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /v1/statement HTTP/1.1"));
+        assert!(request.contains("FROM information_schema.columns"));
+        let mut rows = table_rows;
+        if !request.contains(
+            "table_name IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'demo' AND table_type = 'BASE TABLE')",
+        ) {
+            rows.extend(view_rows);
+        }
+        write_response(&mut stream, &batch_columns_response(Value::Array(rows)));
+        vec![request]
+    });
+    MockServer { address, task }
+}
+
+#[test]
+fn schema_snapshot_excludes_ordinary_views_from_a_mixed_schema() {
+    let server = snapshot_columns_coordinator(
+        vec![json!(["types_test", "amount", "bigint", "NO", null])],
+        vec![json!(["v_types", "amount", "bigint", "NO", null])],
+    );
+    let params = batch_metadata_params(&format!("http://{}", server.address), "demo");
+    let response = metadata_handler::get_schema_snapshot(json!(26), &params);
+
+    let tables = response["result"].as_array().expect("snapshot tables");
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0]["name"], "types_test");
+    assert_eq!(tables[0]["columns"][0]["name"], "amount");
+    let requests = server.finish();
+    let request = requests[0].to_ascii_lowercase();
+    assert!(request.contains("x-trino-catalog: memory"));
+    assert!(request.contains("x-trino-schema: demo"));
+}
+
+#[test]
+fn schema_snapshot_returns_no_tables_for_a_view_only_schema() {
+    let server = snapshot_columns_coordinator(
+        Vec::new(),
+        vec![json!(["v_types", "amount", "bigint", "NO", null])],
+    );
+    let params = batch_metadata_params(&format!("http://{}", server.address), "demo");
+    let response = metadata_handler::get_schema_snapshot(json!(27), &params);
+
+    assert_eq!(response["result"], json!([]));
+    server.finish();
+}
+
 #[test]
 fn all_columns_batch_matches_individual_column_metadata_and_quotes_schema() {
     let server = MockServer::start(vec![batch_columns_response(json!([
