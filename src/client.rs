@@ -10,8 +10,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::blocking::{Client as HttpClient, RequestBuilder, Response};
+use reqwest::cookie::Jar;
 use reqwest::header::RETRY_AFTER;
-use reqwest::StatusCode;
+use reqwest::{Client as AsyncHttpClient, StatusCode};
 use serde_json::Value;
 
 use crate::auth::{self, AuthenticationKind, Credentials, SslVerification};
@@ -50,7 +51,7 @@ pub struct Client {
     /// user explicitly entered one.
     user: Option<String>,
     credentials: Credentials,
-    external_auth: bool,
+    auth_http: Option<AsyncHttpClient>,
     external_auth_timeout: Duration,
     token_cache_key: String,
     session_key: Option<SessionKey>,
@@ -71,6 +72,7 @@ pub struct QueryCancellation {
 struct CancellationSignal {
     cancelled: Mutex<bool>,
     changed: Condvar,
+    async_changed: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -95,6 +97,7 @@ impl QueryCancellation {
         let first = !*cancelled;
         *cancelled = true;
         self.signal.changed.notify_all();
+        self.signal.async_changed.notify_waiters();
         first
     }
 
@@ -147,6 +150,15 @@ impl QueryCancellation {
             .cancelled
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn cancelled(&self) {
+        // Register before reading the flag so a cancel between the check and
+        // the await is not missed. notify_waiters covers already-created futures.
+        let notified = self.signal.async_changed.notified();
+        if !self.is_cancelled() {
+            notified.await;
+        }
     }
 
     /// Wait for a retry delay, returning immediately if the user cancels.
@@ -388,16 +400,28 @@ impl Client {
             }
         };
 
+        // Statement requests and token polls share cookies and TLS settings.
+        // Use async HTTP for polling so cancellation can drop an in-flight request.
+        let cookies = Arc::new(Jar::default());
         let mut http_builder = HttpClient::builder()
             .timeout(REQUEST_TIMEOUT)
-            .cookie_store(true);
+            .cookie_provider(cookies.clone());
+        let mut auth_http_builder = external_auth.then(|| {
+            AsyncHttpClient::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .cookie_provider(cookies)
+        });
         match options.ssl_verification.unwrap_or_default() {
             SslVerification::Full => {}
             SslVerification::Ca => {
                 http_builder = http_builder.danger_accept_invalid_hostnames(true);
+                auth_http_builder =
+                    auth_http_builder.map(|builder| builder.danger_accept_invalid_hostnames(true));
             }
             SslVerification::None => {
                 http_builder = http_builder.danger_accept_invalid_certs(true);
+                auth_http_builder =
+                    auth_http_builder.map(|builder| builder.danger_accept_invalid_certs(true));
             }
         }
         if let Some(ca) = params
@@ -418,6 +442,8 @@ impl Client {
             let certificate = reqwest::Certificate::from_pem(&ca_pem).map_err(|error| {
                 PluginError::invalid_params(format!("invalid Trino CA certificate PEM: {error}"))
             })?;
+            auth_http_builder =
+                auth_http_builder.map(|builder| builder.add_root_certificate(certificate.clone()));
             http_builder = http_builder.add_root_certificate(certificate);
         }
 
@@ -441,6 +467,8 @@ impl Client {
                         "invalid Trino client certificate or key PEM: {error}"
                     ))
                 })?;
+                auth_http_builder =
+                    auth_http_builder.map(|builder| builder.identity(identity.clone()));
                 http_builder = http_builder.identity(identity);
             }
             (Some(_), None) => {
@@ -460,6 +488,13 @@ impl Client {
             .build()
             .map_err(|err| PluginError::internal(format!("could not create HTTP client: {err}")))?;
 
+        let auth_http = auth_http_builder
+            .map(|builder| builder.build())
+            .transpose()
+            .map_err(|err| {
+                PluginError::internal(format!("could not create OAuth2 HTTP client: {err}"))
+            })?;
+
         let cancellation = QueryCancellation::default();
         cancellation.attach_client(http.clone(), credentials.clone());
 
@@ -469,7 +504,7 @@ impl Client {
             params,
             user,
             credentials,
-            external_auth,
+            auth_http,
             external_auth_timeout: options
                 .external_authentication_timeout
                 .unwrap_or(auth::DEFAULT_EXTERNAL_AUTH_TIMEOUT),
@@ -716,9 +751,13 @@ impl Client {
         F: Fn() -> RequestBuilder,
     {
         let response = self.send_with_retries(|| self.credentials.apply(build()).send())?;
-        if !self.external_auth || response.status() != StatusCode::UNAUTHORIZED {
+        let Some(auth_http) = self
+            .auth_http
+            .as_ref()
+            .filter(|_| response.status() == StatusCode::UNAUTHORIZED)
+        else {
             return Ok(response);
-        }
+        };
         let Some(challenge) = auth::parse_bearer_challenge(response.headers()) else {
             return Ok(response);
         };
@@ -728,14 +767,27 @@ impl Client {
         }
 
         let rejected = self.credentials.bearer_token();
-        let token = auth::obtain_token(
-            &self.http,
-            &self.token_cache_key,
-            rejected.as_deref(),
-            &challenge,
-            self.external_auth_timeout,
-        )
-        .map_err(SendError::Plugin)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                SendError::Plugin(PluginError::internal(format!(
+                    "could not start OAuth2 polling: {error}"
+                )))
+            })?;
+        let token = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => Err(SendError::Cancelled),
+                token = auth::obtain_token(
+                    auth_http,
+                    &self.token_cache_key,
+                    rejected.as_deref(),
+                    &challenge,
+                    self.external_auth_timeout,
+                ) => token.map_err(SendError::Plugin),
+            }
+        })?;
         self.credentials.set_bearer_token(Some(token));
         self.send_with_retries(|| self.credentials.apply(build()).send())
     }
@@ -872,7 +924,7 @@ impl Client {
     }
 
     fn unauthorized_hint(&self, headers: &reqwest::header::HeaderMap) -> &'static str {
-        if self.external_auth {
+        if self.auth_http.is_some() {
             return " (the external authentication token was rejected)";
         }
         if self.credentials.bearer_token().is_some() {

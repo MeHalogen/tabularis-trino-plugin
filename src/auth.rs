@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::{Client as HttpClient, RequestBuilder};
+use reqwest::blocking::RequestBuilder;
 use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
-use reqwest::{StatusCode, Url};
+use reqwest::{Client as HttpClient, StatusCode, Url};
 use serde_json::Value;
 
 use crate::error::PluginError;
@@ -238,7 +238,7 @@ fn token_cache() -> &'static Mutex<HashMap<String, String>> {
 }
 
 /// Serializes browser logins so concurrent requests open a single window.
-static LOGIN_LOCK: Mutex<()> = Mutex::new(());
+static LOGIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn cached_token(key: &str) -> Option<String> {
     token_cache().lock().ok()?.get(key).cloned()
@@ -252,16 +252,14 @@ fn store_token(key: &str, token: &str) {
 
 /// Obtain a token for `cache_key`, reusing one another thread obtained while
 /// we waited for the login lock. `rejected` is the token Trino just refused.
-pub fn obtain_token(
+pub async fn obtain_token(
     http: &HttpClient,
     cache_key: &str,
     rejected: Option<&str>,
     challenge: &BearerChallenge,
     timeout: Duration,
 ) -> Result<String, PluginError> {
-    let _guard = LOGIN_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = LOGIN_LOCK.lock().await;
     if let Some(token) = cached_token(cache_key).filter(|token| Some(token.as_str()) != rejected) {
         return Ok(token);
     }
@@ -271,14 +269,14 @@ pub fn obtain_token(
     let opener = open_in_browser;
     #[cfg(test)]
     let opener = |_: &Url| -> Result<(), String> { Ok(()) };
-    let token = run_browser_flow(http, challenge, timeout, &opener)?;
+    let token = run_browser_flow(http, challenge, timeout, &opener).await?;
     store_token(cache_key, &token);
     Ok(token)
 }
 
 /// Open the login page (if any) and poll Trino's token server until the user
 /// finishes logging in.
-pub fn run_browser_flow(
+pub async fn run_browser_flow(
     http: &HttpClient,
     challenge: &BearerChallenge,
     timeout: Duration,
@@ -321,7 +319,8 @@ pub fn run_browser_flow(
         let response = http
             .get(poll_url.clone())
             .timeout(remaining_time()?.min(TOKEN_POLL_REQUEST_TIMEOUT))
-            .send();
+            .send()
+            .await;
         remaining_time()?;
         let response = match response {
             Ok(response) => response,
@@ -337,18 +336,18 @@ pub fn run_browser_flow(
             status,
             StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
         ) {
-            thread::sleep(remaining_time()?.min(TOKEN_POLL_RETRY_DELAY));
+            tokio::time::sleep(remaining_time()?.min(TOKEN_POLL_RETRY_DELAY)).await;
             continue;
         }
         if !status.is_success() {
-            let body = response.text().unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
             remaining_time()?;
             return Err(PluginError::internal(format!(
                 "Trino token server returned HTTP {status}: {}",
                 body.trim()
             )));
         }
-        let body = response.json::<Value>();
+        let body = response.json::<Value>().await;
         remaining_time()?;
         let body = body.map_err(|error| {
             PluginError::internal(format!("Trino token server returned invalid JSON: {error}"))
