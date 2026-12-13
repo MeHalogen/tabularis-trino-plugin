@@ -13,6 +13,8 @@ mod models;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -387,8 +389,8 @@ fn external_authentication_runs_the_browser_flow_and_caches_the_token() {
     }
 }
 
-#[test]
-fn external_authentication_rejects_a_token_received_after_the_deadline() {
+#[tokio::test]
+async fn external_authentication_rejects_a_token_received_after_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let address = listener.local_addr().expect("server address");
     let server = thread::spawn(move || {
@@ -411,11 +413,12 @@ fn external_authentication_rejects_a_token_received_after_the_deadline() {
     };
 
     let result = auth::run_browser_flow(
-        &reqwest::blocking::Client::new(),
+        &reqwest::Client::new(),
         &challenge,
         Duration::from_millis(200),
         &|_| Ok(()),
-    );
+    )
+    .await;
 
     server.join().unwrap();
     let error = result.expect_err("a late token must not be accepted");
@@ -427,17 +430,18 @@ fn external_authentication_rejects_a_token_received_after_the_deadline() {
     );
 }
 
-#[test]
-fn external_authentication_retry_delay_respects_the_deadline() {
+#[tokio::test]
+async fn external_authentication_retry_delay_respects_the_deadline() {
     let server = Server::start(vec![reply("GET", "/token", 503, json!(null))]);
     let challenge = auth::BearerChallenge {
         redirect_server: None,
         token_server: format!("http://{}/token", server.address).parse().unwrap(),
     };
-    let http = reqwest::blocking::Client::new();
+    let http = reqwest::Client::new();
     let started = Instant::now();
 
-    let result = auth::run_browser_flow(&http, &challenge, Duration::from_millis(200), &|_| Ok(()));
+    let result =
+        auth::run_browser_flow(&http, &challenge, Duration::from_millis(200), &|_| Ok(())).await;
     let elapsed = started.elapsed();
 
     server.finish();
@@ -451,6 +455,93 @@ fn external_authentication_retry_delay_respects_the_deadline() {
     assert!(
         elapsed < Duration::from_secs(1),
         "unbounded retry delay: {elapsed:?}"
+    );
+}
+
+#[test]
+fn query_cancellation_interrupts_an_inflight_external_auth_poll() {
+    check_external_auth_cancellation(false);
+}
+
+#[test]
+fn query_cancellation_stops_external_auth_after_a_transient_poll_failure() {
+    check_external_auth_cancellation(true);
+}
+
+fn check_external_auth_cancellation(transient_poll_failure: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let address = listener.local_addr().unwrap();
+    let (poll_tx, poll_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let server = thread::spawn(move || {
+        let (mut statement, _) = listener.accept().unwrap();
+        assert!(read_request(&mut statement).starts_with("POST /v1/statement "));
+        // Omit the browser URL so even the real executable never opens a browser.
+        write!(statement, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer x_token_server=\"http://{address}/token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(statement);
+        let (mut poll, _) = listener.accept().unwrap();
+        assert!(read_request(&mut poll).starts_with("GET /token "));
+        if transient_poll_failure {
+            poll.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+        poll_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(timeout);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_trino-plugin"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = plugin.stdin.take().unwrap();
+    let stdout = plugin.stdout.take().unwrap();
+    let (response_tx, response_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let response: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if response_tx.send(response).is_err() {
+                break;
+            }
+        }
+    });
+    writeln!(stdin, "{}", json!({
+        "jsonrpc": "2.0", "id": 1, "method": "execute_query",
+        "params": {
+            "query": "SELECT 1",
+            "params": {"host": format!("http://{address}?externalAuthentication=true&externalAuthenticationTimeout=30")}
+        }
+    })).unwrap();
+    stdin.flush().unwrap();
+    let poll_seen = poll_rx.recv_timeout(timeout);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "cancel", "params": {"id": 1}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let response = response_rx.recv_timeout(timeout);
+    let _ = release_tx.send(());
+    drop(stdin);
+    if response.is_err() {
+        let _ = plugin.kill();
+    }
+    let status = plugin.wait().unwrap();
+    reader.join().unwrap();
+    server.join().unwrap();
+    poll_seen.expect("token poll reached the coordinator");
+    assert!(status.success());
+    assert_eq!(
+        response.expect("query returns before the login deadline"),
+        json!({
+            "jsonrpc": "2.0", "id": 1, "error": {"code": -32800, "message": "query cancelled"}
+        })
     );
 }
 
