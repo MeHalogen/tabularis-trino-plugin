@@ -23,6 +23,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RATE_LIMIT_RETRY_BUDGET: Duration = Duration::from_secs(30);
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_TRANSIENT_RETRIES: usize = 5;
+const QUERY_RELEASE_RETRY_BUDGET: Duration = Duration::from_secs(2);
+const MAX_QUERY_RELEASE_RETRIES: usize = 2;
 
 /// Session properties are process-local. Tabularis keeps one plugin process
 /// alive for a connection session, so the host releasing that process also
@@ -123,21 +125,57 @@ impl QueryCancellation {
             .clone()
             .ok_or_else(|| PluginError::internal("query cancellation client is unavailable"))?;
 
-        let response = context
-            .credentials
-            .apply(context.http.delete(next_uri))
-            .send()
-            .map_err(|error| {
-                PluginError::internal(format!("could not cancel Trino query: {error}"))
-            })?;
-        if response.status().is_success() || response.status() == StatusCode::NOT_FOUND {
-            *current_query = None;
-            Ok(())
-        } else {
-            Err(PluginError::internal(format!(
-                "Trino rejected query cancellation with HTTP {}",
-                response.status()
-            )))
+        let started = Instant::now();
+        let mut retries = 0;
+        let mut timeout = REQUEST_TIMEOUT;
+        loop {
+            let response = context
+                .credentials
+                .apply(context.http.delete(next_uri.clone()).timeout(timeout))
+                .send()
+                .map_err(|error| {
+                    PluginError::internal(format!("could not cancel Trino query: {error}"))
+                })?;
+            let status = response.status();
+            if status.is_success() || status == StatusCode::NOT_FOUND {
+                *current_query = None;
+                return Ok(());
+            }
+
+            let failed = || {
+                PluginError::internal(format!(
+                    "Trino rejected query cancellation with HTTP {status}"
+                ))
+            };
+            if retries == MAX_QUERY_RELEASE_RETRIES
+                || !matches!(
+                    status,
+                    StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                )
+            {
+                return Err(failed());
+            }
+            let delay = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| retry_after_delay(value, SystemTime::now()))
+                .unwrap_or(DEFAULT_RETRY_DELAY);
+            drop(response);
+            // DELETE is idempotent. Retry only when both the delay and the
+            // next request can fit in the cleanup budget; a failed cleanup
+            // must not hold up an already collected grid page indefinitely.
+            if delay >= QUERY_RELEASE_RETRY_BUDGET.saturating_sub(started.elapsed()) {
+                return Err(failed());
+            }
+            std::thread::sleep(delay);
+            timeout = QUERY_RELEASE_RETRY_BUDGET.saturating_sub(started.elapsed());
+            if timeout.is_zero() {
+                return Err(failed());
+            }
+            retries += 1;
         }
     }
 
