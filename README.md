@@ -50,6 +50,7 @@ across catalogs.
 
 - **Catalog and schema browsing** — Discover catalogs, schemas, tables,
   columns, views, view definitions, and view columns visible to the Trino user.
+  Schema snapshots list base tables only; views remain available separately.
 - **Query execution** — Run SQL in the Tabularis editor and notebooks, including
   federated queries across configured catalogs.
 - **Session properties** — Retain Trino `SET SESSION` and `RESET SESSION`
