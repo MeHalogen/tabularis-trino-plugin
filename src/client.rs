@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::blocking::{Client as HttpClient, RequestBuilder, Response};
@@ -109,13 +109,29 @@ impl QueryCancellation {
         self.delete_current_query()
     }
 
+    /// Release a query after collecting a partial results page, without delaying it for a user cancellation.
+    fn release_page(&self) -> Result<(), PluginError> {
+        self.release_current_query(true)
+    }
+
     pub(crate) fn delete_current_query(&self) -> Result<(), PluginError> {
+        self.release_current_query(false)
+    }
+
+    fn release_current_query(&self, best_effort: bool) -> Result<(), PluginError> {
         // Keep this lock through DELETE so the query worker cannot race us
         // into sending a second cancellation request for the same nextUri.
-        let mut current_query = self
-            .current_query
-            .lock()
-            .map_err(|_| PluginError::internal("query cancellation state is unavailable"))?;
+        let unavailable = || PluginError::internal("query cancellation state is unavailable");
+        let mut current_query = if best_effort {
+            match self.current_query.try_lock() {
+                Ok(current) => current,
+                // An explicit cancellation already owns cleanup; don't wait for it.
+                Err(TryLockError::WouldBlock) => return Ok(()),
+                Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
+            }
+        } else {
+            self.current_query.lock().map_err(|_| unavailable())?
+        };
         let Some(next_uri) = current_query.as_ref().cloned() else {
             // The initial POST may still be in flight. The query thread checks
             // this flag as soon as Trino returns a nextUri.
@@ -130,7 +146,13 @@ impl QueryCancellation {
 
         let started = Instant::now();
         let mut retries = 0;
-        let mut timeout = REQUEST_TIMEOUT;
+        // Automatic cleanup must fit within its budget from the first DELETE.
+        // Explicit user cancellation keeps its normal initial request timeout.
+        let mut timeout = if best_effort {
+            QUERY_RELEASE_RETRY_BUDGET
+        } else {
+            REQUEST_TIMEOUT
+        };
         loop {
             let response = context
                 .credentials
@@ -721,7 +743,7 @@ impl Client {
                 && result.update_type.is_none()
                 && window.is_some_and(|window| window.is_satisfied_by(result.rows_seen))
             {
-                if let Err(error) = self.cancellation.abandon() {
+                if let Err(error) = self.cancellation.release_page() {
                     // The rows are already collected; Trino will expire the
                     // abandoned query on its own if the release fails.
                     eprintln!("could not release finished Trino query page: {error}");

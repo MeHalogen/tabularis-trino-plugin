@@ -1897,6 +1897,59 @@ fn paginated_query_stops_after_the_page_and_releases_the_trino_query() {
 }
 
 #[test]
+fn early_paging_returns_collected_rows_when_the_first_delete_stalls() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let address = listener.local_addr().expect("server address").to_string();
+    let (delete_started_tx, delete_started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut statement, _) = listener.accept().expect("accept statement");
+        assert!(read_request(&mut statement).starts_with("POST /v1/statement "));
+        write_response(
+            &mut statement,
+            &MockResponse::json(
+                "POST",
+                "/v1/statement",
+                json!({
+                    "id": "q", "columns": [{"name": "n", "type": "bigint"}],
+                    "data": [[1], [2]], "nextUri": "/v1/statement/q/1"
+                }),
+            ),
+        );
+
+        let (mut cleanup, _) = listener.accept().expect("accept cleanup");
+        assert!(read_request(&mut cleanup).starts_with("DELETE /v1/statement/q/1 "));
+        delete_started_tx.send(()).expect("notify test");
+        // Deliberately never respond to DELETE. Release the fixture even on baseline failure.
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("test releases the stalled cleanup");
+    });
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let result = query_handler::execute_query(
+            json!(40),
+            &paged_query_params(&address, "SELECT n FROM big ORDER BY n", 1, 1),
+        );
+        let _ = done_tx.send(result);
+    });
+    delete_started_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("started automatic cleanup");
+    let response = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    release_tx.send(()).expect("release the fixture");
+    server.join().expect("mock server thread");
+    worker.join().expect("query worker");
+    let response = response.expect("a ready page must return while the cleanup is still stalled");
+    let result = &response["result"];
+    assert_eq!(result["rows"], json!([[1]]), "{response}");
+    assert_eq!(result["pagination"]["has_more"], true);
+    assert_eq!(result["pagination"]["total_rows"], Value::Null);
+    assert_eq!(result["query_info"]["fetch_stopped_early"], true);
+}
+
+#[test]
 fn early_paging_retries_a_transient_delete_without_fetching_more_rows() {
     for (status, reason) in [(204, "No Content"), (404, "Not Found")] {
         let requests = run_early_page_with_cleanup(vec![
