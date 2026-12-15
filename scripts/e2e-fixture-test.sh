@@ -137,7 +137,7 @@ else
   fail "fixture seed script ran" "$seed_output"
   exit 1
 fi
-if ! cargo build --quiet --bin trino-plugin; then
+if ! cargo build --locked --quiet --bin trino-plugin; then
   fail "plugin binary builds"
   exit 1
 fi
