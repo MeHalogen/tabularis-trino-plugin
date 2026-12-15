@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::blocking::{Client as HttpClient, RequestBuilder, Response};
@@ -109,13 +109,29 @@ impl QueryCancellation {
         self.delete_current_query()
     }
 
+    /// Release a query after collecting a partial results page, without delaying it for a user cancellation.
+    fn release_page(&self) -> Result<(), PluginError> {
+        self.release_current_query(true)
+    }
+
     pub(crate) fn delete_current_query(&self) -> Result<(), PluginError> {
+        self.release_current_query(false)
+    }
+
+    fn release_current_query(&self, best_effort: bool) -> Result<(), PluginError> {
         // Keep this lock through DELETE so the query worker cannot race us
         // into sending a second cancellation request for the same nextUri.
-        let mut current_query = self
-            .current_query
-            .lock()
-            .map_err(|_| PluginError::internal("query cancellation state is unavailable"))?;
+        let unavailable = || PluginError::internal("query cancellation state is unavailable");
+        let mut current_query = if best_effort {
+            match self.current_query.try_lock() {
+                Ok(current) => current,
+                // An explicit cancellation already owns cleanup; don't wait for it.
+                Err(TryLockError::WouldBlock) => return Ok(()),
+                Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
+            }
+        } else {
+            self.current_query.lock().map_err(|_| unavailable())?
+        };
         let Some(next_uri) = current_query.as_ref().cloned() else {
             // The initial POST may still be in flight. The query thread checks
             // this flag as soon as Trino returns a nextUri.
@@ -130,7 +146,13 @@ impl QueryCancellation {
 
         let started = Instant::now();
         let mut retries = 0;
-        let mut timeout = REQUEST_TIMEOUT;
+        // Automatic cleanup must fit within its budget from the first DELETE.
+        // Explicit user cancellation keeps its normal initial request timeout.
+        let mut timeout = if best_effort {
+            QUERY_RELEASE_RETRY_BUDGET
+        } else {
+            REQUEST_TIMEOUT
+        };
         loop {
             let response = context
                 .credentials
@@ -721,7 +743,7 @@ impl Client {
                 && result.update_type.is_none()
                 && window.is_some_and(|window| window.is_satisfied_by(result.rows_seen))
             {
-                if let Err(error) = self.cancellation.abandon() {
+                if let Err(error) = self.cancellation.release_page() {
                     // The rows are already collected; Trino will expire the
                     // abandoned query on its own if the release fails.
                     eprintln!("could not release finished Trino query page: {error}");
@@ -1136,6 +1158,78 @@ mod retry_tests {
         assert!(cancellation.mark_cancelled());
         assert!(finished_rx.recv_timeout(timeout).unwrap());
         worker.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod page_release_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn ready_page_release_does_not_wait_for_explicit_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let next_uri = format!("http://{}/page", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let cancellation = QueryCancellation::default();
+        cancellation.attach_client(
+            HttpClient::builder().no_proxy().build().unwrap(),
+            Credentials::none(),
+        );
+        cancellation.set_next_uri(Some(next_uri));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(line, "DELETE /page HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            started_tx.send(()).unwrap();
+            reply_rx.recv_timeout(timeout * 2).unwrap();
+            // A failed cancellation leaves the URI tracked: a waiting page
+            // release could otherwise send a second DELETE after the lock drops.
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            listener
+        });
+
+        let explicit = cancellation.clone();
+        let cancel_worker = thread::spawn(move || explicit.cancel());
+        started_rx.recv_timeout(timeout).unwrap();
+
+        let (released_tx, released_rx) = mpsc::channel();
+        let page_worker = thread::spawn(move || {
+            let _ = released_tx.send(cancellation.release_page());
+        });
+        let released = released_rx.recv_timeout(timeout);
+        reply_tx.send(()).unwrap();
+        assert!(cancel_worker.join().unwrap().is_err());
+        page_worker.join().unwrap();
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        released
+            .expect("page cleanup must return before explicit cancellation receives a response")
+            .expect("skipping cleanup must succeed");
     }
 }
 
