@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 struct Plugin(Child);
 
 impl Plugin {
-    fn spawn() -> (Self, ChildStdin) {
+    fn spawn(stdout: Stdio) -> (Self, ChildStdin) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_trino-plugin"))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .spawn()
             .expect("spawn plugin");
         let input = child.stdin.take().unwrap();
@@ -99,7 +99,7 @@ fn coordinator() -> (TcpListener, String) {
 
 #[test]
 fn idle_eof_exits_immediately() {
-    let (mut plugin, input) = Plugin::spawn();
+    let (mut plugin, input) = Plugin::spawn(Stdio::null());
     drop(input);
     plugin.exit_within(Duration::from_secs(1));
 }
@@ -114,23 +114,28 @@ fn eof_does_not_wait_indefinitely_for_delete() {
     assert_bounded_query_eof(true);
 }
 
-fn assert_bounded_query_eof(stall_delete: bool) {
-    let (listener, host) = coordinator();
-    let (mut plugin, mut input) = Plugin::spawn();
+fn stall_query_result(input: &mut ChildStdin, listener: &TcpListener, host: &str) -> TcpStream {
     request(
-        &mut input,
+        input,
         1,
         "execute_query",
         json!({"query":"SELECT 1","params":{"host":host}}),
     );
-    let mut submit = accept(&listener, Duration::from_secs(3));
+    let mut submit = accept(listener, Duration::from_secs(3));
     assert!(read_request(&submit).starts_with("POST /v1/statement "));
     let page =
         json!({"id":"q1","nextUri":format!("{host}/v1/statement/q/1"),"stats":{"state":"RUNNING"}});
     reply(&mut submit, "200 OK", &page.to_string());
     drop(submit);
-    let stalled = accept(&listener, Duration::from_secs(3));
+    let stalled = accept(listener, Duration::from_secs(3));
     assert!(read_request(&stalled).starts_with("GET /v1/statement/q/1 "));
+    stalled
+}
+
+fn assert_bounded_query_eof(stall_delete: bool) {
+    let (listener, host) = coordinator();
+    let (mut plugin, mut input) = Plugin::spawn(Stdio::null());
+    let _stalled = stall_query_result(&mut input, &listener, &host);
     drop(input);
     let mut cancel = accept(&listener, Duration::from_secs(3));
     assert!(read_request(&cancel).starts_with("DELETE /v1/statement/q/1 "));
@@ -138,13 +143,12 @@ fn assert_bounded_query_eof(stall_delete: bool) {
         reply(&mut cancel, "204 No Content", "");
     }
     plugin.exit_within(Duration::from_secs(3));
-    drop(stalled);
 }
 
 #[test]
 fn eof_is_bounded_while_metadata_is_stalled_and_work_is_queued() {
     let (listener, host) = coordinator();
-    let (mut plugin, mut input) = Plugin::spawn();
+    let (mut plugin, mut input) = Plugin::spawn(Stdio::null());
     let params = json!({"params":{"host":host}});
     request(&mut input, 1, "get_databases", params.clone());
     let stalled = accept(&listener, Duration::from_secs(3));
@@ -157,4 +161,53 @@ fn eof_is_bounded_while_metadata_is_stalled_and_work_is_queued() {
         std::io::ErrorKind::WouldBlock
     );
     drop(stalled);
+}
+
+#[test]
+fn eof_discards_queued_metadata_after_the_in_flight_request_finishes() {
+    let (listener, host) = coordinator();
+    let (queued_listener, queued_host) = coordinator();
+    let (mut plugin, mut input) = Plugin::spawn(Stdio::piped());
+    let _stalled_get = stall_query_result(&mut input, &listener, &host);
+    request(
+        &mut input,
+        2,
+        "get_databases",
+        json!({"params":{"host":host}}),
+    );
+    let mut metadata = accept(&listener, Duration::from_secs(3));
+    assert!(read_request(&metadata).starts_with("POST /v1/statement "));
+    request(
+        &mut input,
+        3,
+        "get_databases",
+        json!({"params":{"host":queued_host}}),
+    );
+    drop(input);
+
+    // The EOF-triggered DELETE proves shutdown has started. Leave it unanswered
+    // so the metadata worker can finish its current request during the grace period.
+    let cancel = accept(&listener, Duration::from_secs(3));
+    assert!(read_request(&cancel).starts_with("DELETE /v1/statement/q/1 "));
+    reply(
+        &mut metadata,
+        "200 OK",
+        &json!({"columns":[{"name":"Catalog","type":"varchar"}],"data":[["memory"]]}).to_string(),
+    );
+    drop(metadata);
+
+    plugin.exit_within(Duration::from_secs(3));
+    let stdout = plugin.0.stdout.take().unwrap();
+    let line = BufReader::new(stdout)
+        .lines()
+        .next()
+        .expect("in-flight metadata response")
+        .unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["id"], json!(2));
+    assert_eq!(response["result"], json!(["memory"]));
+    match queued_listener.accept() {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("queued metadata reached the coordinator after EOF: {other:?}"),
+    }
 }
