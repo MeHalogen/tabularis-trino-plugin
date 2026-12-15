@@ -190,6 +190,10 @@ fn read_request(stream: &mut TcpStream) -> String {
 }
 
 fn write_response(stream: &mut TcpStream, response: &MockResponse) {
+    try_write_response(stream, response).expect("write mock response");
+}
+
+fn try_write_response(stream: &mut TcpStream, response: &MockResponse) -> std::io::Result<()> {
     let body = response.body.as_bytes();
     write!(
         stream,
@@ -197,13 +201,12 @@ fn write_response(stream: &mut TcpStream, response: &MockResponse) {
         response.status,
         response.reason,
         body.len()
-    )
-    .expect("write response headers");
+    )?;
     for (name, value) in &response.headers {
-        write!(stream, "{name}: {value}\r\n").expect("write custom response header");
+        write!(stream, "{name}: {value}\r\n")?;
     }
-    write!(stream, "\r\n").expect("finish response headers");
-    stream.write_all(body).expect("write response body");
+    write!(stream, "\r\n")?;
+    stream.write_all(body)
 }
 
 #[test]
@@ -279,20 +282,65 @@ fn query_values_preserve_decimal_and_large_integer_precision_in_nested_types() {
 }
 
 #[test]
-fn retries_transient_http_statuses() {
+fn retries_transient_result_fetch_statuses() {
     let server = MockServer::start(vec![
-        MockResponse::raw("POST", "/v1/statement", 503, "Service Unavailable", ""),
+        MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        MockResponse::raw("GET", "/page", 503, "Service Unavailable", ""),
+        MockResponse::json("GET", "/page", json!({"data": [[true]]})),
+    ]);
+    let result = server
+        .client()
+        .run_query("SELECT true")
+        .expect("retry succeeds");
+
+    assert_eq!(result.rows, [json!([true])]);
+    assert_eq!(server.finish().len(), 3);
+}
+
+#[test]
+fn a_gateway_failure_after_accepting_a_write_reports_an_unknown_outcome() {
+    let sql = "INSERT INTO audit_retry VALUES (17)";
+    for (status, reason) in [
+        (502, "Bad Gateway"),
+        (503, "Service Unavailable"),
+        (504, "Gateway Timeout"),
+    ] {
+        // The gateway has consumed the write but substituted its own reply.
+        let server = MockServer::start(vec![MockResponse::raw(
+            "POST",
+            "/v1/statement",
+            status,
+            reason,
+            "",
+        )]);
+        let error = server.client().run_query(sql).unwrap_err();
+        assert_eq!(error.code, -32603);
+        assert!(error.message.contains("outcome is unknown"), "{error}");
+        assert!(error.message.contains(&format!("HTTP {status}")), "{error}");
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].ends_with(sql));
+    }
+}
+
+#[test]
+fn a_rate_limit_rejection_before_submission_can_be_retried() {
+    let server = MockServer::start(vec![
+        rate_limited("0"),
         MockResponse::json(
             "POST",
             "/v1/statement",
-            json!({"columns": [{"name": "ok"}], "data": [[true]]}),
+            json!({"updateType": "INSERT", "updateCount": 1}),
         ),
     ]);
-    let mut client = server.client();
-    let result = client.run_query("SELECT true").expect("retry succeeds");
-
-    assert_eq!(result.rows, [json!([true])]);
-    assert_eq!(server.finish().len(), 2);
+    let sql = "INSERT INTO audit_retry VALUES (17)";
+    assert_eq!(
+        server.client().run_query(sql).unwrap().update_count,
+        Some(1)
+    );
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.ends_with(sql)));
 }
 
 fn rate_limited(retry_after: &str) -> MockResponse {
@@ -421,6 +469,44 @@ fn cancels_query_if_fetching_a_result_page_fails() {
 
     let requests = server.finish();
     assert!(requests[2].starts_with("DELETE /v1/statement/q/1 "));
+}
+
+#[test]
+fn an_uncancelled_result_fetch_timeout_remains_a_fetch_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = Client::connect_with_request_timeout(
+        ConnectionParams::from_value(&json!({"host": format!("http://{address}")})),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut submit, _) = listener.accept().unwrap();
+        assert!(read_request(&mut submit).starts_with("POST /v1/statement "));
+        write_response(
+            &mut submit,
+            &MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        );
+        let (mut page, _) = listener.accept().unwrap();
+        assert!(read_request(&mut page).starts_with("GET /page "));
+        let (mut cleanup, _) = listener.accept().unwrap();
+        assert!(read_request(&mut cleanup).starts_with("DELETE /page "));
+        write_response(
+            &mut cleanup,
+            &MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
+        );
+        drop(page);
+    });
+
+    let error = client.run_query("SELECT 1").unwrap_err();
+    assert_eq!(error.code, -32603);
+    assert!(
+        error
+            .message
+            .contains("failed while fetching Trino query results"),
+        "{error}"
+    );
+    server.join().unwrap();
 }
 
 #[test]
@@ -1414,6 +1500,64 @@ fn a_result_page_404_after_delete_is_reported_as_cancellation() {
     );
 }
 
+#[test]
+fn failed_cancellation_does_not_mask_a_result_fetch_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (get_started_tx, get_started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let timeout = std::time::Duration::from_secs(5);
+    let server = thread::spawn(move || {
+        let (mut submit, _) = listener.accept().unwrap();
+        assert!(read_request(&mut submit).starts_with("POST /v1/statement "));
+        write_response(
+            &mut submit,
+            &MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        );
+        let (mut page, _) = listener.accept().unwrap();
+        assert!(read_request(&mut page).starts_with("GET /page "));
+        get_started_tx.send(()).unwrap();
+
+        let (mut cancel, _) = listener.accept().unwrap();
+        assert!(read_request(&mut cancel).starts_with("DELETE /page "));
+        write_response(
+            &mut cancel,
+            &MockResponse::raw("DELETE", "/page", 403, "Forbidden", ""),
+        );
+        release_rx.recv_timeout(timeout).unwrap();
+        write_response(
+            &mut page,
+            &MockResponse::raw("GET", "/page", 500, "Server Error", "fetch failed"),
+        );
+
+        let (mut cleanup, _) = listener.accept().unwrap();
+        assert!(read_request(&mut cleanup).starts_with("DELETE /page "));
+        write_response(
+            &mut cleanup,
+            &MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
+        );
+    });
+
+    let cancellation = QueryCancellation::default();
+    let mut client = Client::connect(ConnectionParams::from_value(
+        &json!({"host": format!("http://{address}")}),
+    ))
+    .unwrap();
+    client.set_cancellation(cancellation.clone());
+    let worker = thread::spawn(move || client.run_query("SELECT 1"));
+    get_started_rx.recv_timeout(timeout).unwrap();
+    assert!(cancellation
+        .cancel()
+        .unwrap_err()
+        .message
+        .contains("HTTP 403"));
+    release_tx.send(()).unwrap();
+    let error = worker.join().unwrap().unwrap_err();
+    assert_eq!(error.code, -32603);
+    assert!(error.message.contains("fetch failed"), "{error}");
+    server.join().unwrap();
+}
+
 fn successful_result_page() -> MockResponse {
     MockResponse::json("GET", "/v1/statement/q/1", json!({"data": [[1]]}))
 }
@@ -1445,7 +1589,16 @@ fn assert_cancellation_reaches_trino(window: Option<RowWindow>, page_response: M
             &mut cancel,
             &MockResponse::raw("DELETE", "/v1/statement/q/1", 204, "No Content", ""),
         );
-        write_response(&mut page, &page_response);
+        // The client may have already dropped the GET upon DELETE acknowledgement.
+        if let Err(error) = try_write_response(&mut page, &page_response) {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "{error}"
+            );
+        }
     });
 
     let cancellation = QueryCancellation::default();
@@ -1557,7 +1710,25 @@ fn cancellation_during_statement_submission_cancels_after_trino_returns_next_uri
 }
 
 #[test]
-fn cancelled_statement_is_not_retried_after_transient_submission_failure() {
+fn cancelled_statement_is_not_retried_after_a_rate_limit_rejection() {
+    let error = cancel_during_failed_submission(rate_limited("0"));
+    assert_eq!(error.code, -32800);
+}
+
+#[test]
+fn cancellation_during_an_ambiguous_write_still_reports_uncertainty() {
+    let error = cancel_during_failed_submission(MockResponse::raw(
+        "POST",
+        "/v1/statement",
+        504,
+        "Gateway Timeout",
+        "",
+    ));
+    assert_eq!(error.code, -32603);
+    assert!(error.message.contains("outcome is unknown"), "{error}");
+}
+
+fn cancel_during_failed_submission(response: MockResponse) -> error::PluginError {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let timeout = std::time::Duration::from_secs(5);
@@ -1569,10 +1740,7 @@ fn cancelled_statement_is_not_retried_after_transient_submission_failure() {
         assert!(read_request(&mut post).starts_with("POST /v1/statement "));
         post_tx.send(()).unwrap();
         release_rx.recv_timeout(timeout).unwrap();
-        write_response(
-            &mut post,
-            &MockResponse::raw("POST", "/v1/statement", 503, "Service Unavailable", ""),
-        );
+        write_response(&mut post, &response);
         // If the client retries, let it finish so the test can report the
         // unexpected POST instead of hanging on a request with no response.
         listener.set_nonblocking(true).unwrap();
@@ -1607,14 +1775,14 @@ fn cancelled_statement_is_not_retried_after_transient_submission_failure() {
     ))
     .unwrap();
     client.set_cancellation(cancellation.clone());
-    let worker = thread::spawn(move || client.run_query("SELECT 1"));
+    let worker = thread::spawn(move || client.run_query("INSERT INTO audit_retry VALUES (17)"));
     post_rx.recv_timeout(timeout).unwrap();
     cancellation.cancel().unwrap();
     release_tx.send(()).unwrap();
     let result = worker.join().unwrap();
     let _ = finished_tx.send(());
     server.join().unwrap();
-    assert_eq!(result.expect_err("query should be cancelled").code, -32800);
+    result.expect_err("submission should not succeed")
 }
 
 #[test]
@@ -1624,6 +1792,7 @@ fn stdio_stays_responsive_while_cancel_delete_is_pending() {
     let (get_started_tx, get_started_rx) = mpsc::channel();
     let (delete_started_tx, delete_started_rx) = mpsc::channel();
     let (release_delete_tx, release_delete_rx) = mpsc::channel();
+    let (release_page_tx, release_page_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         let (mut submit, _) = listener.accept().expect("accept statement");
         assert!(read_request(&mut submit).starts_with("POST /v1/statement "));
@@ -1650,10 +1819,11 @@ fn stdio_stays_responsive_while_cancel_delete_is_pending() {
             &mut cancel,
             &MockResponse::raw("DELETE", "/v1/statement/q/1", 204, "No Content", ""),
         );
-        write_response(
-            &mut page,
-            &MockResponse::json("GET", "/v1/statement/q/1", json!({"data": [[1]]})),
-        );
+        // Keep the GET open until the plugin has returned cancellation.
+        release_page_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("query replies without waiting for the pending GET");
+        drop(page);
     });
 
     let mut plugin = Command::new(env!("CARGO_BIN_EXE_trino-plugin"))
@@ -1719,6 +1889,7 @@ fn stdio_stays_responsive_while_cancel_delete_is_pending() {
     let response: Value = serde_json::from_str(&response).expect("valid JSON-RPC response");
     assert_eq!(response["id"], json!(42));
     assert_eq!(response["error"]["code"], json!(-32800));
+    release_page_tx.send(()).expect("release the pending GET");
 
     drop(stdin);
     assert!(plugin.wait().expect("plugin exits").success());
@@ -1744,6 +1915,9 @@ fn metadata_does_not_delay_stdio_ping_or_query_cancellation() {
         );
         let (mut page, _) = listener.accept().unwrap();
         assert!(read_request(&mut page).starts_with("GET /page "));
+        // Headers have arrived, but the response body never completes.
+        page.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+            .unwrap();
         page_tx.send(()).unwrap();
 
         let (mut metadata, _) = listener.accept().unwrap();
@@ -1756,13 +1930,10 @@ fn metadata_does_not_delay_stdio_ping_or_query_cancellation() {
             &mut cancel,
             &MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
         );
-        write_response(
-            &mut page,
-            &MockResponse::json("GET", "/page", json!({"data": [[1]]})),
-        );
         release_rx
             .recv_timeout(timeout)
             .expect("test releases catalog lookup");
+        drop(page);
         write_response(
             &mut metadata,
             &MockResponse::json("POST", "/v1/statement", json!({"data": [["memory"]]})),

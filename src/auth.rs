@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::RequestBuilder;
+use reqwest::blocking::RequestBuilder as BlockingRequestBuilder;
 use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
-use reqwest::{Client as HttpClient, StatusCode, Url};
+use reqwest::{Client as HttpClient, RequestBuilder, StatusCode, Url};
 use serde_json::Value;
 
 use crate::error::PluginError;
@@ -170,6 +170,16 @@ impl Credentials {
         Self {
             basic: None,
             bearer: Arc::new(Mutex::new(token)),
+        }
+    }
+
+    pub fn apply_blocking(&self, request: BlockingRequestBuilder) -> BlockingRequestBuilder {
+        if let Some((username, password)) = &self.basic {
+            return request.basic_auth(username, Some(password));
+        }
+        match self.bearer_token() {
+            Some(token) => request.bearer_auth(token),
+            None => request,
         }
     }
 
