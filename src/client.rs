@@ -1161,6 +1161,78 @@ mod retry_tests {
     }
 }
 
+#[cfg(test)]
+mod page_release_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn ready_page_release_does_not_wait_for_explicit_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let next_uri = format!("http://{}/page", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let cancellation = QueryCancellation::default();
+        cancellation.attach_client(
+            HttpClient::builder().no_proxy().build().unwrap(),
+            Credentials::none(),
+        );
+        cancellation.set_next_uri(Some(next_uri));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            let mut request = BufReader::new(&mut stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(line, "DELETE /page HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            started_tx.send(()).unwrap();
+            reply_rx.recv_timeout(timeout * 2).unwrap();
+            // A failed cancellation leaves the URI tracked: a waiting page
+            // release could otherwise send a second DELETE after the lock drops.
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            listener
+        });
+
+        let explicit = cancellation.clone();
+        let cancel_worker = thread::spawn(move || explicit.cancel());
+        started_rx.recv_timeout(timeout).unwrap();
+
+        let (released_tx, released_rx) = mpsc::channel();
+        let page_worker = thread::spawn(move || {
+            let _ = released_tx.send(cancellation.release_page());
+        });
+        let released = released_rx.recv_timeout(timeout);
+        reply_tx.send(()).unwrap();
+        assert!(cancel_worker.join().unwrap().is_err());
+        page_worker.join().unwrap();
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        released
+            .expect("page cleanup must return before explicit cancellation receives a response")
+            .expect("skipping cleanup must succeed");
+    }
+}
+
 fn coordinator_url(
     host: &str,
     port: Option<u16>,
