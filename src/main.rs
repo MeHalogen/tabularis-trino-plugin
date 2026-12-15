@@ -8,8 +8,10 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 mod auth;
 mod client;
@@ -20,6 +22,7 @@ mod rpc;
 mod utils;
 
 const METADATA_QUEUE_CAPACITY: usize = 32;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 fn main() {
     let stdin = io::stdin();
@@ -28,8 +31,13 @@ fn main() {
     // call cannot delay cancellation of a query already on a worker.
     let (metadata_tx, metadata_rx) = mpsc::sync_channel::<String>(METADATA_QUEUE_CAPACITY);
     let metadata_stdout = Arc::clone(&stdout);
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let metadata_shutdown = Arc::clone(&shutting_down);
     let metadata_worker = thread::spawn(move || {
         for request in metadata_rx {
+            if metadata_shutdown.load(Ordering::Acquire) {
+                break;
+            }
             if !write_response(&metadata_stdout, rpc::handle_line(&request)) {
                 break;
             }
@@ -38,6 +46,7 @@ fn main() {
     let (completed_tx, completed_rx) = mpsc::channel::<String>();
     let mut queries: HashMap<String, (client::QueryCancellation, JoinHandle<()>)> = HashMap::new();
 
+    let mut cancellation_workers = Vec::<JoinHandle<()>>::new();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
@@ -45,6 +54,7 @@ fn main() {
             continue;
         }
 
+        cancellation_workers.retain(|worker| !worker.is_finished());
         for finished in completed_rx.try_iter() {
             if let Some((_, task)) = queries.remove(&finished) {
                 let _ = task.join();
@@ -69,11 +79,11 @@ fn main() {
                 {
                     let cancellation = cancellation.clone();
                     let id = id.clone();
-                    thread::spawn(move || {
+                    cancellation_workers.push(thread::spawn(move || {
                         if let Err(error) = cancellation.delete_current_query() {
                             eprintln!("failed to cancel Trino query {id}: {error}");
                         }
-                    });
+                    }));
                 }
             }
             continue;
@@ -117,10 +127,32 @@ fn main() {
         }
     }
 
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    shutting_down.store(true, Ordering::Release);
     drop(metadata_tx);
-    let _ = metadata_worker.join();
-    for (_, (_, task)) in queries {
-        let _ = task.join();
+    let mut workers = cancellation_workers;
+    workers.push(metadata_worker);
+    for (id, (cancellation, task)) in queries {
+        if !task.is_finished() && cancellation.mark_cancelled() {
+            workers.push(thread::spawn(move || {
+                if let Err(error) = cancellation.delete_current_query() {
+                    eprintln!("failed to cancel Trino query {id}: {error}");
+                }
+            }));
+        }
+        workers.push(task);
+    }
+    // Join completed workers only; stalled coordinator requests and a blocked
+    // stdout must not extend process lifetime beyond the shared grace period.
+    while workers.iter().any(|worker| !worker.is_finished()) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    for worker in workers.into_iter().filter(|worker| worker.is_finished()) {
+        let _ = worker.join();
     }
 }
 
