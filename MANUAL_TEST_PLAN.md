@@ -66,7 +66,9 @@ connection's password, so clear it before testing.
 Click **Test Connection**. Expected result: the app reports success. Click
 **Save**, then open the connection. If there is a **Load Databases** action,
 use it after enabling multiple database browsing; `memory` and `tpch` should
-be available. Keep `memory` as the connection's default database/catalog.
+be available. Keep `memory` as the connection's default database/catalog. There
+is no saved default schema. For unqualified table names, select `demo` as the
+query's schema; otherwise qualify table names such as `memory.demo.types_test`.
 
 ## 4. Check metadata in the sidebar
 

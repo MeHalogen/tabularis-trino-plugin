@@ -118,7 +118,6 @@ The connection screenshot uses a local test account; the password is masked.
 | Host | Trino coordinator hostname or URL. Use an `https://` URL for HTTPS. Append [connection options](#connection-options) as a query string. |
 | Port | Coordinator port. A port written in the Host URL takes precedence; otherwise the plugin uses this field. For a bare hostname the default is `8080`; a URL with neither port specified uses its scheme default (`80` or `443`). Set `5432` for the local fixture, or the configured HTTPS port (often `443` or `8443`) for a TLS deployment. |
 | Database name | Default Trino catalog. Enable multiple database browsing to browse additional catalogs. |
-| Schema | Optional default schema for browsing and query context. |
 | Username | Trino user; defaults to `tabularis` when blank. With token or external authentication, leave it blank to use the user from the token. |
 | Password | Optional; password authentication requires HTTPS. Leave it blank for a Trino server without authentication, such as a local Docker cluster; Trino rejects passwords over plain HTTP. With `authentication=token`, holds the access token. |
 | SSL mode | Disabled, Preferred, Required, Verify CA, or Verify Identity. |
@@ -127,6 +126,17 @@ The connection screenshot uses a local test account; the password is masked.
 
 The connection-string field is not used. Configure the coordinator and catalog
 through the standard connection fields.
+
+The saved connection sets a default catalog, not a default schema. Select a
+schema for the query when the editor offers a schema selector, or qualify the
+table name in SQL, for example:
+
+```sql
+SELECT count(*) FROM memory.demo.types_test;
+```
+
+For direct JSON-RPC calls, pass `schema` alongside `query` in the request
+parameters. A `schema` field inside the nested connection parameters is ignored.
 
 ### Connection options
 
