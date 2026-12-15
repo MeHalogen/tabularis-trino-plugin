@@ -6,13 +6,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
-use reqwest::blocking::{Client as HttpClient, RequestBuilder, Response};
+use reqwest::blocking::Client as BlockingHttpClient;
 use reqwest::cookie::Jar;
 use reqwest::header::RETRY_AFTER;
-use reqwest::{Client as AsyncHttpClient, StatusCode};
+use reqwest::{Client as HttpClient, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 
 use crate::auth::{self, AuthenticationKind, Credentials, SslVerification};
@@ -46,6 +47,7 @@ struct SessionKey {
 
 pub struct Client {
     http: HttpClient,
+    cancel_client: BlockingHttpClient,
     endpoint: reqwest::Url,
     params: ConnectionParams,
     /// Value for `X-Trino-User`. With token or external authentication Trino
@@ -53,7 +55,7 @@ pub struct Client {
     /// user explicitly entered one.
     user: Option<String>,
     credentials: Credentials,
-    auth_http: Option<AsyncHttpClient>,
+    auth_http: Option<HttpClient>,
     external_auth_timeout: Duration,
     token_cache_key: String,
     session_key: Option<SessionKey>,
@@ -72,15 +74,23 @@ pub struct QueryCancellation {
 
 #[derive(Default)]
 struct CancellationSignal {
-    cancelled: Mutex<bool>,
-    changed: Condvar,
-    async_changed: tokio::sync::Notify,
+    requested: AtomicBool,
+    acknowledged: AtomicBool,
+    request_changed: tokio::sync::Notify,
+    acknowledgement_changed: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
 struct CancellationHttpContext {
-    http: HttpClient,
+    http: BlockingHttpClient,
     credentials: Credentials,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryRelease {
+    UserCancel,
+    FetchError,
+    PartialPage,
 }
 
 impl QueryCancellation {
@@ -91,38 +101,30 @@ impl QueryCancellation {
 
     /// Mark the query immediately, returning true for the first cancel notification.
     pub(crate) fn mark_cancelled(&self) -> bool {
-        let mut cancelled = self
-            .signal
-            .cancelled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let first = !*cancelled;
-        *cancelled = true;
-        self.signal.changed.notify_all();
-        self.signal.async_changed.notify_waiters();
+        let first = !self.signal.requested.swap(true, Ordering::Relaxed);
+        self.signal.request_changed.notify_waiters();
         first
     }
 
-    /// Release the tracked Trino query without marking it as cancelled by
-    /// the user, e.g. once a paginated request has all the rows it needs.
+    /// Release the tracked query after a fetch error, without acknowledging a user cancellation.
     fn abandon(&self) -> Result<(), PluginError> {
-        self.delete_current_query()
+        self.release_current_query(QueryRelease::FetchError)
     }
 
     /// Release a query after collecting a partial results page, without delaying it for a user cancellation.
     fn release_page(&self) -> Result<(), PluginError> {
-        self.release_current_query(true)
+        self.release_current_query(QueryRelease::PartialPage)
     }
 
     pub(crate) fn delete_current_query(&self) -> Result<(), PluginError> {
-        self.release_current_query(false)
+        self.release_current_query(QueryRelease::UserCancel)
     }
 
-    fn release_current_query(&self, best_effort: bool) -> Result<(), PluginError> {
+    fn release_current_query(&self, reason: QueryRelease) -> Result<(), PluginError> {
         // Keep this lock through DELETE so the query worker cannot race us
         // into sending a second cancellation request for the same nextUri.
         let unavailable = || PluginError::internal("query cancellation state is unavailable");
-        let mut current_query = if best_effort {
+        let mut current_query = if reason == QueryRelease::PartialPage {
             match self.current_query.try_lock() {
                 Ok(current) => current,
                 // An explicit cancellation already owns cleanup; don't wait for it.
@@ -148,7 +150,7 @@ impl QueryCancellation {
         let mut retries = 0;
         // Automatic cleanup must fit within its budget from the first DELETE.
         // Explicit user cancellation keeps its normal initial request timeout.
-        let mut timeout = if best_effort {
+        let mut timeout = if reason == QueryRelease::PartialPage {
             QUERY_RELEASE_RETRY_BUDGET
         } else {
             REQUEST_TIMEOUT
@@ -156,7 +158,7 @@ impl QueryCancellation {
         loop {
             let response = context
                 .credentials
-                .apply(context.http.delete(next_uri.clone()).timeout(timeout))
+                .apply_blocking(context.http.delete(next_uri.clone()).timeout(timeout))
                 .send()
                 .map_err(|error| {
                     PluginError::internal(format!("could not cancel Trino query: {error}"))
@@ -164,6 +166,10 @@ impl QueryCancellation {
             let status = response.status();
             if status.is_success() || status == StatusCode::NOT_FOUND {
                 *current_query = None;
+                if reason == QueryRelease::UserCancel {
+                    self.signal.acknowledged.store(true, Ordering::Relaxed);
+                    self.signal.acknowledgement_changed.notify_waiters();
+                }
                 return Ok(());
             }
 
@@ -205,41 +211,37 @@ impl QueryCancellation {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        *self
-            .signal
-            .cancelled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.signal.requested.load(Ordering::Relaxed)
+    }
+
+    fn is_acknowledged(&self) -> bool {
+        self.signal.acknowledged.load(Ordering::Relaxed)
     }
 
     async fn cancelled(&self) {
-        // Register before reading the flag so a cancel between the check and
-        // the await is not missed. notify_waiters covers already-created futures.
-        let notified = self.signal.async_changed.notified();
+        // Register before reading the flag so a notification can't be missed.
+        let notified = self.signal.request_changed.notified();
         if !self.is_cancelled() {
             notified.await;
         }
     }
 
-    /// Wait for a retry delay, returning immediately if the user cancels.
-    fn wait_for_retry(&self, delay: Duration) -> Result<(), SendError> {
-        let cancelled = self
-            .signal
-            .cancelled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (cancelled, _) = self
-            .signal
-            .changed
-            .wait_timeout_while(cancelled, delay, |cancelled| !*cancelled)
-            .unwrap_or_else(|e| e.into_inner());
-        if *cancelled {
-            return Err(SendError::Cancelled);
+    async fn acknowledged(&self) {
+        let notified = self.signal.acknowledgement_changed.notified();
+        if !self.is_acknowledged() {
+            notified.await;
         }
-        Ok(())
     }
 
-    fn attach_client(&self, http: HttpClient, credentials: Credentials) {
+    async fn wait_for_submission_retry(&self, delay: Duration) -> Result<(), SendError> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(SendError::Cancelled),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+
+    fn attach_client(&self, http: BlockingHttpClient, credentials: Credentials) {
         if let Ok(mut context) = self.cancel_http.lock() {
             *context = Some(CancellationHttpContext { http, credentials });
         }
@@ -247,7 +249,10 @@ impl QueryCancellation {
 
     fn set_next_uri(&self, next_uri: Option<reqwest::Url>) {
         if let Ok(mut current_query) = self.current_query.lock() {
-            *current_query = next_uri;
+            // A fetched page can race with a successful DELETE of the prior URI.
+            if !self.is_acknowledged() {
+                *current_query = next_uri;
+            }
         }
     }
 }
@@ -311,6 +316,13 @@ impl Client {
     /// This does not contact the coordinator; call `run_query` (for example
     /// with `SELECT 1`) to check that the endpoint and credentials work.
     pub fn connect(params: ConnectionParams) -> Result<Self, PluginError> {
+        Self::connect_with_request_timeout(params, REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn connect_with_request_timeout(
+        params: ConnectionParams,
+        request_timeout: Duration,
+    ) -> Result<Self, PluginError> {
         let host = params
             .host
             .as_deref()
@@ -460,31 +472,7 @@ impl Client {
             }
         };
 
-        // Statement requests and token polls share cookies and TLS settings.
-        // Use async HTTP for polling so cancellation can drop an in-flight request.
-        let cookies = Arc::new(Jar::default());
-        let mut http_builder = HttpClient::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .cookie_provider(cookies.clone());
-        let mut auth_http_builder = external_auth.then(|| {
-            AsyncHttpClient::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .cookie_provider(cookies)
-        });
-        match options.ssl_verification.unwrap_or_default() {
-            SslVerification::Full => {}
-            SslVerification::Ca => {
-                http_builder = http_builder.danger_accept_invalid_hostnames(true);
-                auth_http_builder =
-                    auth_http_builder.map(|builder| builder.danger_accept_invalid_hostnames(true));
-            }
-            SslVerification::None => {
-                http_builder = http_builder.danger_accept_invalid_certs(true);
-                auth_http_builder =
-                    auth_http_builder.map(|builder| builder.danger_accept_invalid_certs(true));
-            }
-        }
-        if let Some(ca) = params
+        let certificate = if let Some(ca) = params
             .ssl_ca
             .as_deref()
             .map(str::trim)
@@ -499,13 +487,12 @@ impl Client {
                     "invalid Trino CA certificate PEM: no CERTIFICATE block was found",
                 ));
             }
-            let certificate = reqwest::Certificate::from_pem(&ca_pem).map_err(|error| {
+            Some(reqwest::Certificate::from_pem(&ca_pem).map_err(|error| {
                 PluginError::invalid_params(format!("invalid Trino CA certificate PEM: {error}"))
-            })?;
-            auth_http_builder =
-                auth_http_builder.map(|builder| builder.add_root_certificate(certificate.clone()));
-            http_builder = http_builder.add_root_certificate(certificate);
-        }
+            })?)
+        } else {
+            None
+        };
 
         let client_certificate = params
             .ssl_cert
@@ -517,19 +504,16 @@ impl Client {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        match (client_certificate, client_key) {
+        let identity = match (client_certificate, client_key) {
             (Some(certificate), Some(key)) => {
                 let mut identity_pem = load_pem(certificate, "Trino client certificate")?;
                 identity_pem.push(b'\n');
                 identity_pem.extend(load_pem(key, "Trino client private key")?);
-                let identity = reqwest::Identity::from_pem(&identity_pem).map_err(|error| {
+                Some(reqwest::Identity::from_pem(&identity_pem).map_err(|error| {
                     PluginError::invalid_params(format!(
                         "invalid Trino client certificate or key PEM: {error}"
                     ))
-                })?;
-                auth_http_builder =
-                    auth_http_builder.map(|builder| builder.identity(identity.clone()));
-                http_builder = http_builder.identity(identity);
+                })?)
             }
             (Some(_), None) => {
                 return Err(PluginError::invalid_params(
@@ -541,25 +525,59 @@ impl Client {
                     "a Trino client private key requires its certificate",
                 ));
             }
-            (None, None) => {}
-        }
+            (None, None) => None,
+        };
 
-        let http = http_builder
+        // All protocol requests and token polls share cookies and TLS settings.
+        let cookies = Arc::new(Jar::default());
+        let verification = options.ssl_verification.unwrap_or_default();
+        let async_builder = || {
+            let mut builder = HttpClient::builder()
+                .timeout(request_timeout)
+                .cookie_provider(cookies.clone())
+                .danger_accept_invalid_hostnames(verification == SslVerification::Ca)
+                .danger_accept_invalid_certs(verification == SslVerification::None);
+            if let Some(certificate) = &certificate {
+                builder = builder.add_root_certificate(certificate.clone());
+            }
+            if let Some(identity) = &identity {
+                builder = builder.identity(identity.clone());
+            }
+            builder
+        };
+        let http = async_builder()
+            // Statement replays must be decided here, not by reqwest or a redirect.
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| PluginError::internal(format!("could not create HTTP client: {err}")))?;
-
-        let auth_http = auth_http_builder
-            .map(|builder| builder.build())
+        let auth_http = external_auth
+            .then(|| async_builder().build())
             .transpose()
             .map_err(|err| {
                 PluginError::internal(format!("could not create OAuth2 HTTP client: {err}"))
             })?;
 
+        let mut cancel_builder = BlockingHttpClient::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .cookie_provider(cookies)
+            .danger_accept_invalid_hostnames(verification == SslVerification::Ca)
+            .danger_accept_invalid_certs(verification == SslVerification::None);
+        if let Some(certificate) = certificate {
+            cancel_builder = cancel_builder.add_root_certificate(certificate);
+        }
+        if let Some(identity) = identity {
+            cancel_builder = cancel_builder.identity(identity);
+        }
+        let cancel_client = cancel_builder.build().map_err(|err| {
+            PluginError::internal(format!("could not create cancellation HTTP client: {err}"))
+        })?;
         let cancellation = QueryCancellation::default();
-        cancellation.attach_client(http.clone(), credentials.clone());
+        cancellation.attach_client(cancel_client.clone(), credentials.clone());
 
         Ok(Self {
             http,
+            cancel_client,
             endpoint,
             params,
             user,
@@ -648,7 +666,7 @@ impl Client {
     }
 
     pub fn set_cancellation(&mut self, cancellation: QueryCancellation) {
-        cancellation.attach_client(self.http.clone(), self.credentials.clone());
+        cancellation.attach_client(self.cancel_client.clone(), self.credentials.clone());
         self.cancellation = cancellation;
     }
 
@@ -688,44 +706,55 @@ impl Client {
         }
         let started_at = Instant::now();
         let session_header = self.session_header()?;
-
-        let response = self
-            .send_authenticated(|| {
-                let mut request = self
-                    .http
-                    .post(self.endpoint.clone())
-                    .header("X-Trino-Source", "Tabularis")
-                    .header("X-Trino-Client-Info", "Tabularis Trino plugin")
-                    .header("Content-Type", "text/plain; charset=utf-8")
-                    .body(sql.to_string());
-                if let Some(session) = session_header.as_deref() {
-                    request = request.header("X-Trino-Session", session);
-                }
-                if let Some(catalog) = self
-                    .params
-                    .database
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                {
-                    request = request.header("X-Trino-Catalog", catalog);
-                }
-                if let Some(schema) = schema.filter(|value| !value.is_empty()) {
-                    request = request.header("X-Trino-Schema", schema);
-                }
-                if let Some(user) = &self.user {
-                    request = request.header("X-Trino-User", user);
-                }
-                request
-            })
-            .map_err(|err| match err {
-                SendError::Http(err) => {
-                    PluginError::internal(format!("could not submit query to Trino: {err:?}"))
-                }
-                SendError::Plugin(err) => err,
-                SendError::Cancelled => Self::cancelled_error(),
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                PluginError::internal(format!("could not start Trino HTTP runtime: {error}"))
             })?;
 
-        let mut page = self.read_response(response)?;
+        // Do not drop an in-flight submission on cancel: its first page may
+        // contain the only nextUri we can use to cancel it on the coordinator.
+        let mut page = runtime.block_on(async {
+            let response = self
+                .send_authenticated(RequestKind::Submission, || {
+                    let mut request = self
+                        .http
+                        .post(self.endpoint.clone())
+                        .header("X-Trino-Source", "Tabularis")
+                        .header("X-Trino-Client-Info", "Tabularis Trino plugin")
+                        .header("Content-Type", "text/plain; charset=utf-8")
+                        .body(sql.to_string());
+                    if let Some(session) = session_header.as_deref() {
+                        request = request.header("X-Trino-Session", session);
+                    }
+                    if let Some(catalog) = self
+                        .params
+                        .database
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                    {
+                        request = request.header("X-Trino-Catalog", catalog);
+                    }
+                    if let Some(schema) = schema.filter(|value| !value.is_empty()) {
+                        request = request.header("X-Trino-Schema", schema);
+                    }
+                    if let Some(user) = &self.user {
+                        request = request.header("X-Trino-User", user);
+                    }
+                    request
+                })
+                .await
+                .map_err(|err| match err {
+                    SendError::Http(err) if err.is_connect() || err.is_builder() => {
+                        PluginError::internal(format!("could not submit query to Trino: {err:?}"))
+                    }
+                    SendError::Http(err) => Self::unknown_submission_outcome(err),
+                    SendError::Plugin(err) => err,
+                    SendError::Cancelled => Self::cancelled_error(),
+                })?;
+            self.read_response(response, RequestKind::Submission).await
+        })?;
         let mut result = QueryResult::default();
         loop {
             let next_url = page
@@ -761,28 +790,40 @@ impl Client {
                 return Ok(result);
             };
 
-            let response = match self.send_authenticated(|| self.http.get(next_url.clone())) {
-                Ok(response) => response,
-                Err(err) => {
-                    let _ = self.cancellation.abandon();
-                    return Err(match err {
-                        SendError::Http(err) => PluginError::internal(format!(
-                            "failed while fetching Trino query results: {err}"
-                        )),
-                        SendError::Plugin(err) => err,
-                        SendError::Cancelled => Self::cancelled_error(),
-                    });
+            let mut page_missing = false;
+            let fetched = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation.acknowledged() => Err(Self::cancelled_error()),
+                    page = async {
+                        let response = self
+                            .send_authenticated(RequestKind::ResultPage, || self.http.get(next_url.clone()))
+                            .await
+                            .map_err(|err| match err {
+                                SendError::Http(err) => PluginError::internal(format!(
+                                    "failed while fetching Trino query results: {err}"
+                                )),
+                                SendError::Plugin(err) => err,
+                                SendError::Cancelled => Self::cancelled_error(),
+                            })?;
+                        page_missing = response.status() == StatusCode::NOT_FOUND;
+                        self.read_response(response, RequestKind::ResultPage).await
+                    } => page,
                 }
-            };
-            let page_missing = response.status() == StatusCode::NOT_FOUND;
-            page = match self.read_response(response) {
+            });
+            page = match fetched {
                 Ok(page) => page,
                 Err(err) => {
-                    // Cleanup must not set the user-cancelled flag. It also waits
-                    // for any in-flight DELETE, distinguishing a released query
-                    // from a failed cancellation request.
-                    let released = self.cancellation.abandon().is_ok();
-                    if page_missing && released && self.cancellation.is_cancelled() {
+                    // Reconcile with a DELETE that may be completing just as
+                    // the GET fails. Ordinary cleanup must not acknowledge a cancel.
+                    if !self.cancellation.is_acknowledged() {
+                        if page_missing && self.cancellation.is_cancelled() {
+                            let _ = self.cancellation.delete_current_query();
+                        } else {
+                            let _ = self.cancellation.abandon();
+                        }
+                    }
+                    if self.cancellation.is_acknowledged() {
                         return Err(Self::cancelled_error());
                     }
                     return Err(err);
@@ -803,14 +844,25 @@ impl Client {
         }
     }
 
+    fn unknown_submission_outcome(reason: impl std::fmt::Display) -> PluginError {
+        PluginError::internal(format!(
+            "Trino statement outcome is unknown ({reason}). The statement may have executed; \
+             it was not automatically resubmitted. Verify the outcome before retrying."
+        ))
+    }
+
     /// Send a request with the connection's credentials. With external
     /// authentication, a 401 bearer challenge triggers the browser login and
     /// the request is retried once with the new token.
-    fn send_authenticated<F>(&self, build: F) -> Result<Response, SendError>
+    async fn send_authenticated<F>(
+        &self,
+        kind: RequestKind,
+        build: F,
+    ) -> Result<Response, SendError>
     where
         F: Fn() -> RequestBuilder,
     {
-        let response = self.send_with_retries(|| self.credentials.apply(build()).send())?;
+        let response = self.send_with_retries(kind, &build).await?;
         let Some(auth_http) = self
             .auth_http
             .as_ref()
@@ -822,60 +874,64 @@ impl Client {
             return Ok(response);
         };
         drop(response);
-        if self.cancellation.is_cancelled() {
-            return Err(SendError::Cancelled);
-        }
-
         let rejected = self.credentials.bearer_token();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                SendError::Plugin(PluginError::internal(format!(
-                    "could not start OAuth2 polling: {error}"
-                )))
-            })?;
-        let token = runtime.block_on(async {
-            tokio::select! {
+        let obtain_token = auth::obtain_token(
+            auth_http,
+            &self.token_cache_key,
+            rejected.as_deref(),
+            &challenge,
+            self.external_auth_timeout,
+        );
+        let waiting = match kind {
+            RequestKind::Submission => tokio::select! {
                 biased;
-                _ = self.cancellation.cancelled() => Err(SendError::Cancelled),
-                token = auth::obtain_token(
-                    auth_http,
-                    &self.token_cache_key,
-                    rejected.as_deref(),
-                    &challenge,
-                    self.external_auth_timeout,
-                ) => token.map_err(SendError::Plugin),
-            }
-        })?;
-        self.credentials.set_bearer_token(Some(token));
-        self.send_with_retries(|| self.credentials.apply(build()).send())
+                _ = self.cancellation.cancelled() => return Err(SendError::Cancelled),
+                token = obtain_token => token,
+            },
+            // The whole result fetch, including authentication, is already
+            // interruptible on acknowledged cancellation.
+            RequestKind::ResultPage => obtain_token.await,
+        };
+        self.credentials
+            .set_bearer_token(Some(waiting.map_err(SendError::Plugin)?));
+        self.send_with_retries(kind, &build).await
     }
 
-    fn send_with_retries<F>(&self, mut send: F) -> Result<Response, SendError>
-    where
-        F: FnMut() -> Result<Response, reqwest::Error>,
-    {
+    async fn send_with_retries(
+        &self,
+        kind: RequestKind,
+        build: &impl Fn() -> RequestBuilder,
+    ) -> Result<Response, SendError> {
         let retry_started = Instant::now();
         for attempt in 0..=MAX_TRANSIENT_RETRIES {
-            if self.cancellation.is_cancelled() {
+            if kind == RequestKind::Submission && self.cancellation.is_cancelled() {
                 return Err(SendError::Cancelled);
             }
-            let response = send().map_err(SendError::Http)?;
+            let response = self
+                .credentials
+                .apply(build())
+                .send()
+                .await
+                .map_err(SendError::Http)?;
             let status = response.status();
-            let transient = matches!(
+            let gateway_failure = matches!(
                 status,
-                StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::BAD_GATEWAY
+                StatusCode::BAD_GATEWAY
                     | StatusCode::SERVICE_UNAVAILABLE
                     | StatusCode::GATEWAY_TIMEOUT
             );
-            // A successful in-flight response may contain the nextUri needed
-            // for cleanup. Only stop here when there is no query page to read.
-            if !transient {
+            // A gateway failure does not establish that the POST was rejected.
+            // Unlike GET, replaying it could execute the same SQL twice.
+            if kind == RequestKind::Submission && gateway_failure {
+                return Err(SendError::Plugin(Self::unknown_submission_outcome(
+                    format_args!("HTTP {status}"),
+                )));
+            }
+            // HTTP 429 explicitly rejects the request before submission.
+            if status != StatusCode::TOO_MANY_REQUESTS && !gateway_failure {
                 return Ok(response);
             }
-            if self.cancellation.is_cancelled() {
+            if kind == RequestKind::Submission && self.cancellation.is_cancelled() {
                 return Err(SendError::Cancelled);
             }
             if attempt == MAX_TRANSIENT_RETRIES {
@@ -905,13 +961,22 @@ impl Client {
                     .min(Duration::from_secs(2))
             };
             drop(response);
-            self.cancellation.wait_for_retry(delay)?;
+            match kind {
+                RequestKind::Submission => {
+                    self.cancellation.wait_for_submission_retry(delay).await?
+                }
+                RequestKind::ResultPage => tokio::time::sleep(delay).await,
+            }
         }
 
         unreachable!("retry loop returns on its final attempt")
     }
 
-    fn read_response(&self, response: Response) -> Result<Value, PluginError> {
+    async fn read_response(
+        &self,
+        response: Response,
+        kind: RequestKind,
+    ) -> Result<Value, PluginError> {
         let status = response.status();
         if !status.is_success() {
             let hint = if status == StatusCode::UNAUTHORIZED {
@@ -921,6 +986,7 @@ impl Client {
             };
             let message = response
                 .text()
+                .await
                 .unwrap_or_else(|_| "response body unavailable".to_string());
             return Err(PluginError::internal(format!(
                 "Trino returned HTTP {status}: {}{hint}",
@@ -958,9 +1024,17 @@ impl Client {
             (Vec::new(), Vec::new())
         };
 
-        let page: Value = response
-            .json()
-            .map_err(|err| PluginError::internal(format!("Trino returned invalid JSON: {err}")))?;
+        let page: Value = response.json().await.map_err(|err| match kind {
+            RequestKind::Submission => Self::unknown_submission_outcome(format_args!(
+                "could not read Trino's first query page: {err}"
+            )),
+            RequestKind::ResultPage if err.is_timeout() || err.is_body() => {
+                PluginError::internal(format!("failed while fetching Trino query results: {err}"))
+            }
+            RequestKind::ResultPage => {
+                PluginError::internal(format!("Trino returned invalid JSON: {err}"))
+            }
+        })?;
         if page.get("error").is_none() {
             self.apply_session_updates(&cleared_sessions, &set_sessions)?;
         }
@@ -1095,6 +1169,12 @@ impl Client {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Submission,
+    ResultPage,
+}
+
 enum SendError {
     Http(reqwest::Error),
     Plugin(PluginError),
@@ -1144,7 +1224,12 @@ mod retry_tests {
         let (finished_tx, finished_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
             started_tx.send(()).unwrap();
-            let result = worker_cancellation.wait_for_retry(Duration::from_secs(30));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let result = runtime
+                .block_on(worker_cancellation.wait_for_submission_retry(Duration::from_secs(30)));
             finished_tx
                 .send(matches!(result, Err(SendError::Cancelled)))
                 .unwrap();
@@ -1177,7 +1262,7 @@ mod page_release_tests {
             .unwrap();
         let cancellation = QueryCancellation::default();
         cancellation.attach_client(
-            HttpClient::builder().no_proxy().build().unwrap(),
+            BlockingHttpClient::builder().no_proxy().build().unwrap(),
             Credentials::none(),
         );
         cancellation.set_next_uri(Some(next_uri));

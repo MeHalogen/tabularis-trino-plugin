@@ -196,7 +196,11 @@ using **JSON-RPC 2.0 over stdio**:
    standard input; the plugin writes responses to standard output.
 3. The plugin submits SQL to Trino's `/v1/statement` endpoint, follows each
    `nextUri` until the statement finishes, and sends an HTTP `DELETE` to cancel
-   a running statement when requested.
+   a running statement when requested. Once Trino acknowledges the cancellation,
+   the plugin stops waiting for any pending result page.
+   If a gateway returns HTTP 502, 503, or 504 during submission, the plugin
+   reports that the outcome is unknown instead of resubmitting the SQL. Verify
+   whether the statement took effect before retrying.
 4. For a paginated request, rows outside the requested page are discarded as
    they arrive. Once a row past the page has been read, the plugin sends
    `DELETE` for the remaining `nextUri` and returns the page with `has_more`
