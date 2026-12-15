@@ -43,6 +43,33 @@ jobs:
           test -s fixture/https/certs/ca.crt
           test -s fixture/https/certs/https-server.pem
 
+  trino-e2e:
+    name: Live Trino E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Validate Compose configurations
+        run: |
+          docker compose -f fixture/docker-compose.yml config --quiet
+          docker compose -f fixture/https/docker-compose.yaml config --quiet
+          docker compose -f fixture/oauth/docker-compose.yaml config --quiet
+      - name: Run live Trino fixture tests
+        timeout-minutes: 10
+        run: ./scripts/e2e-fixture-test.sh
+      - name: Print Trino logs on failure
+        if: failure()
+        run: docker compose -f fixture/docker-compose.yml logs --no-color
+      - name: Tear down Trino fixture
+        if: always()
+        run: docker compose -f fixture/docker-compose.yml down --volumes
+
   audit:
     name: Security audit
     runs-on: ubuntu-latest
