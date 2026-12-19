@@ -221,3 +221,50 @@ fn invalid_json_still_produces_a_parse_error() {
     assert_eq!(replies[0]["error"]["code"], json!(-32700));
     assert_eq!(replies[1]["id"], json!(1));
 }
+
+#[test]
+fn a_saturated_metadata_queue_answers_requests_and_stays_silent_for_notifications() {
+    let (listener, host) = coordinator();
+    let mut run = Run::spawn();
+
+    // Stall the single metadata worker on a coordinator request that is never
+    // answered, so the channel fills behind it.
+    run.send(json!({
+        "jsonrpc": "2.0",
+        "method": "get_databases",
+        "params": {"params": {"host": host.clone()}},
+    }));
+    let stalled = accept(&listener, Duration::from_secs(10));
+    assert!(read_request(&stalled).starts_with("POST /v1/statement "));
+
+    for _ in 0..40 {
+        run.send(json!({
+            "jsonrpc": "2.0",
+            "method": "get_databases",
+            "params": {"params": {"host": host.clone()}},
+        }));
+    }
+    // A request names an id, so it must still be told the worker is busy —
+    // even though every notification before it was dropped silently.
+    run.send(json!({
+        "jsonrpc": "2.0",
+        "method": "get_databases",
+        "params": {"params": {"host": host.clone()}},
+        "id": 64,
+    }));
+    thread::sleep(Duration::from_millis(500));
+
+    // Unblock: dropping both ends fails the stalled read, and the queued lines
+    // fail fast because the listener is gone, so the plugin drains and exits.
+    drop(stalled);
+    drop(listener);
+
+    let replies = run.finish();
+    assert_eq!(
+        replies.len(),
+        1,
+        "a notification must not be answered from a full queue: {replies:?}"
+    );
+    assert_eq!(replies[0]["id"], json!(64));
+    assert_eq!(replies[0]["error"]["code"], json!(-32603));
+}

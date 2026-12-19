@@ -112,11 +112,23 @@ fn main() {
 
         if method.is_some_and(rpc::uses_coordinator_for_metadata) {
             if metadata_tx.try_send(trimmed.to_string()).is_err() {
-                let id = request.get("id").cloned().unwrap_or_default();
-                let response =
-                    rpc::error_response(id, -32603, "Trino metadata worker is busy or unavailable");
-                if !write_response(&stdout, Some(response)) {
-                    break;
+                // A notification has no `id` member and must never be answered,
+                // so the busy error is only for requests — `id: null` included,
+                // since that is a request that named no id.
+                match request.get("id") {
+                    Some(id) => {
+                        let response = rpc::error_response(
+                            id.clone(),
+                            -32603,
+                            "Trino metadata worker is busy or unavailable",
+                        );
+                        if !write_response(&stdout, Some(response)) {
+                            break;
+                        }
+                    }
+                    None => eprintln!(
+                        "dropped a metadata notification while the Trino metadata worker was busy"
+                    ),
                 }
             }
             continue;
