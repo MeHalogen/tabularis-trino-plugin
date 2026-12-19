@@ -115,7 +115,7 @@ fn main() {
                 let id = request.get("id").cloned().unwrap_or_default();
                 let response =
                     rpc::error_response(id, -32603, "Trino metadata worker is busy or unavailable");
-                if !write_response(&stdout, response) {
+                if !write_response(&stdout, Some(response)) {
                     break;
                 }
             }
@@ -156,7 +156,11 @@ fn main() {
     }
 }
 
-fn write_response(stdout: &Arc<Mutex<io::Stdout>>, response: serde_json::Value) -> bool {
+fn write_response(stdout: &Arc<Mutex<io::Stdout>>, response: Option<serde_json::Value>) -> bool {
+    // Notifications are executed but never answered (JSON-RPC 2.0 §4.1).
+    let Some(response) = response else {
+        return true;
+    };
     let mut body = match serde_json::to_string(&response) {
         Ok(body) => body,
         Err(error) => format!(
