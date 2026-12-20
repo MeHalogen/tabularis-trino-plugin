@@ -48,16 +48,24 @@ pub fn handle_line_with_cancellation(
         }
     };
 
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+
+    // JSON-RPC 2.0 §5.1: a request without the "2.0" version or a string
+    // method is an Invalid Request (-32600), not a notification or an
+    // unknown method.
+    let method = request.get("method").and_then(Value::as_str);
+    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_none() {
+        return Some(error_response(id, -32600, "Invalid Request"));
+    }
+    let method = method.expect("validated above");
+
     // JSON-RPC 2.0 §4.1: a request object without an `id` member is a
     // notification — dispatch it, but never answer. An explicit `"id": null`
     // is still a request and keeps its reply.
-    let method = request.get("method").and_then(Value::as_str);
-    let notification = method.is_some() && request.get("id").is_none();
-
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let notification = request.get("id").is_none();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
 
-    let response = match method.unwrap_or("") {
+    let response = match method {
         "initialize" => ok_response(id, Value::Null),
         "ping" => ok_response(id, Value::Null),
         "test_connection" => handlers::query::test_connection(id, &params),
