@@ -136,6 +136,25 @@ fn notifications_are_executed_silently_and_requests_get_one_reply() {
 }
 
 #[test]
+fn non_string_methods_are_not_notifications() {
+    let mut run = Run::spawn();
+    let methods = [json!(null), json!(42), json!(false), json!([]), json!({})];
+    for method in &methods {
+        run.send(json!({"jsonrpc": "2.0", "method": method}));
+    }
+    run.send(json!({"jsonrpc": "2.0", "method": "ping"}));
+    run.send(json!({"jsonrpc": "2.0", "method": "ping", "id": 42}));
+
+    let replies = run.finish();
+    assert_eq!(replies.len(), methods.len() + 1, "replies: {replies:?}");
+    for reply in &replies[..methods.len()] {
+        assert_eq!(reply.get("id"), Some(&Value::Null));
+        assert!(reply["error"].is_object());
+    }
+    assert_eq!(replies[methods.len()]["id"], json!(42));
+}
+
+#[test]
 fn numeric_string_and_null_ids_each_get_one_reply() {
     let mut run = Run::spawn();
     run.send(json!({"jsonrpc": "2.0", "method": "ping", "id": 7}));

@@ -48,17 +48,13 @@ pub fn handle_line_with_cancellation(
     // JSON-RPC 2.0 §4.1: a request object without an `id` member is a
     // notification — dispatch it, but never answer. An explicit `"id": null`
     // is still a request and keeps its reply.
-    let notification = request.get("method").is_some() && request.get("id").is_none();
+    let method = request.get("method").and_then(Value::as_str);
+    let notification = method.is_some() && request.get("id").is_none();
 
     let id = request.get("id").cloned().unwrap_or(Value::Null);
-    let method = request
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
 
-    let response = match method.as_str() {
+    let response = match method.unwrap_or("") {
         "initialize" => ok_response(id, Value::Null),
         "ping" => ok_response(id, Value::Null),
         "test_connection" => handlers::query::test_connection(id, &params),
