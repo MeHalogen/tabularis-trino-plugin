@@ -5,6 +5,8 @@
 //! Trino queries are stateless HTTP executions tracked in
 //! `system.runtime.queries` and terminated via `system.runtime.kill_query`.
 
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 
 use crate::client::Client;
@@ -105,11 +107,12 @@ pub(crate) fn finalize_sessions(
     current_query_ids: &[String],
 ) -> Vec<ServerSession> {
     let observer = observer_query_id.map(str::trim);
+    let current: HashSet<_> = current_query_ids.iter().map(|id| id.trim()).collect();
     sessions
         .into_iter()
         .filter(|s| observer.is_none_or(|obs| s.id != obs))
         .map(|mut s| {
-            s.is_current = current_query_ids.iter().any(|cid| s.id == cid.trim());
+            s.is_current = current.contains(s.id.as_str());
             s
         })
         .collect()
@@ -137,12 +140,15 @@ pub fn list_server_sessions(id: Value, request_params: &Value) -> Value {
         Err(error) => return error_response(id, error.code, &error.message),
     };
 
-    let current_query_ids = client.active_query_ids();
+    // Keep IDs for siblings that finish during discovery, and include those
+    // that start while the coordinator is processing the listing.
+    let mut current_query_ids = client.active_query_ids();
     let result = match client.run_query(LIST_SESSIONS_SQL) {
         Ok(result) => result,
         Err(error) => return error_response(id, error.code, &error.message),
     };
 
+    current_query_ids.extend(client.active_query_ids());
     let observer_id = result.query_id.clone();
     let raw_sessions: Vec<ServerSession> = result
         .rows

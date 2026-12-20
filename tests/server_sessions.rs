@@ -65,6 +65,16 @@ fn write_json_response(stream: &mut TcpStream, body: &Value) {
 
 #[test]
 fn list_cancel_and_terminate_server_sessions_round_trip_against_mock_coordinator() {
+    run_session_round_trip(false);
+}
+
+#[test]
+fn marks_sibling_started_during_session_discovery_as_current() {
+    run_session_round_trip(true);
+}
+
+fn run_session_round_trip(start_during_listing: bool) {
+    let (listing_started, wait_for_listing) = std::sync::mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let recorded_sql: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -76,16 +86,13 @@ fn list_cancel_and_terminate_server_sessions_round_trip_against_mock_coordinator
     let release_server = in_flight_release.clone();
 
     let server = thread::spawn(move || {
-        // Expect 5 HTTP requests:
-        // 1) POST /v1/statement (slow sibling query -> returns nextUri)
-        // 2) GET /v1/statement/sibling/2 (waits on barrier while list_server_sessions runs)
-        // 3) POST /v1/statement (list_server_sessions)
-        // 4) POST /v1/statement (cancel_server_session -> CALL system.runtime.kill_query)
-        // 5) POST /v1/statement (terminate_server_session -> CALL system.runtime.kill_query)
+        // Five requests: sibling submission and poll, listing, cancel, terminate.
+        // The listing can arrive before or after the sibling starts polling.
         let mut handles = Vec::new();
         for _ in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
             let recorded = recorded_sql_server.clone();
+            let listing_started = listing_started.clone();
             let ready = ready_server.clone();
             let release = release_server.clone();
             let base = format!("http://{addr}");
@@ -103,6 +110,11 @@ fn list_cancel_and_terminate_server_sessions_round_trip_against_mock_coordinator
                             }),
                         );
                     } else if body.contains("system.runtime.queries") {
+                        if start_during_listing {
+                            listing_started.send(()).unwrap();
+                            // The first poll proves the sibling has registered its query ID.
+                            ready.wait();
+                        }
                         write_json_response(
                             &mut stream,
                             &json!({
@@ -167,6 +179,11 @@ fn list_cancel_and_terminate_server_sessions_round_trip_against_mock_coordinator
     // Launch a sibling query in flight so its query_id is registered as active.
     let sibling_params = conn_params.clone();
     let sibling = thread::spawn(move || {
+        if start_during_listing {
+            wait_for_listing
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -180,7 +197,9 @@ fn list_cancel_and_terminate_server_sessions_round_trip_against_mock_coordinator
         assert!(resp.get("result").is_some(), "sibling failed: {resp}");
     });
 
-    in_flight_ready.wait();
+    if !start_during_listing {
+        in_flight_ready.wait();
+    }
 
     // List sessions while sibling is in flight.
     let list_req = json!({
@@ -227,7 +246,12 @@ fn list_cancel_and_terminate_server_sessions_round_trip_against_mock_coordinator
         }
     });
     let cancel_resp = rpc::handle_line(&cancel_req.to_string());
-    assert_eq!(cancel_resp["result"], Value::Null, "{cancel_resp}");
+    assert!(cancel_resp.get("error").is_none(), "{cancel_resp}");
+    assert_eq!(
+        cancel_resp.get("result"),
+        Some(&Value::Null),
+        "{cancel_resp}"
+    );
 
     let term_req = json!({
         "jsonrpc": "2.0",
@@ -239,7 +263,8 @@ fn list_cancel_and_terminate_server_sessions_round_trip_against_mock_coordinator
         }
     });
     let term_resp = rpc::handle_line(&term_req.to_string());
-    assert_eq!(term_resp["result"], Value::Null, "{term_resp}");
+    assert!(term_resp.get("error").is_none(), "{term_resp}");
+    assert_eq!(term_resp.get("result"), Some(&Value::Null), "{term_resp}");
 
     server.join().unwrap();
 
