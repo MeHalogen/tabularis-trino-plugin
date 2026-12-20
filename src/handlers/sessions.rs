@@ -318,7 +318,7 @@ mod tests {
                     "session_id": "bad'id;--"
                 }
             });
-            let resp = handle_line(&req.to_string());
+            let resp = handle_line(&req.to_string()).expect("session validation error response");
             assert_eq!(resp["id"], id);
             assert_eq!(resp["error"]["code"], -32602, "{resp}");
         }

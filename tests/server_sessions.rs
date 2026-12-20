@@ -193,7 +193,7 @@ fn run_session_round_trip(start_during_listing: bool) {
                 "query": "SELECT 'slow'"
             }
         });
-        let resp = rpc::handle_line(&req.to_string());
+        let resp = rpc::handle_line(&req.to_string()).expect("execute_query response");
         assert!(resp.get("result").is_some(), "sibling failed: {resp}");
     });
 
@@ -208,7 +208,7 @@ fn run_session_round_trip(start_during_listing: bool) {
         "method": "list_server_sessions",
         "params": { "params": conn_params }
     });
-    let list_resp = rpc::handle_line(&list_req.to_string());
+    let list_resp = rpc::handle_line(&list_req.to_string()).expect("list_server_sessions response");
     let rows = list_resp["result"]
         .as_array()
         .expect("list_server_sessions result array");
@@ -245,7 +245,8 @@ fn run_session_round_trip(start_during_listing: bool) {
             "session_id": "20261219_154500_00003_external"
         }
     });
-    let cancel_resp = rpc::handle_line(&cancel_req.to_string());
+    let cancel_resp =
+        rpc::handle_line(&cancel_req.to_string()).expect("cancel_server_session response");
     assert!(cancel_resp.get("error").is_none(), "{cancel_resp}");
     assert_eq!(
         cancel_resp.get("result"),
@@ -262,7 +263,8 @@ fn run_session_round_trip(start_during_listing: bool) {
             "session_id": "20261219_154500_00003_external"
         }
     });
-    let term_resp = rpc::handle_line(&term_req.to_string());
+    let term_resp =
+        rpc::handle_line(&term_req.to_string()).expect("terminate_server_session response");
     assert!(term_resp.get("error").is_none(), "{term_resp}");
     assert_eq!(term_resp.get("result"), Some(&Value::Null), "{term_resp}");
 
