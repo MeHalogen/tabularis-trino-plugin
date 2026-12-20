@@ -1405,6 +1405,13 @@ fn coordinator_url(
                 })?;
             }
         }
+        // Endpoints are resolved with `Url::join`, which replaces the last path
+        // segment unless it ends with a slash. Keep a configured path prefix
+        // such as `/trino` as a directory so `v1/statement` is appended to it.
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
         Ok(url)
     } else {
         let scheme = if secure { "https" } else { "http" };
