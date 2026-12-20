@@ -1333,6 +1333,41 @@ fn session_properties_are_isolated_between_connections() {
 }
 
 #[test]
+fn session_properties_are_isolated_between_coordinator_paths() {
+    let server = MockServer::start(vec![
+        MockResponse::json("POST", "/east/v1/statement", json!({"data": []}))
+            .with_header("X-Trino-Set-Session", "query_max_run_time=10m"),
+        MockResponse::json("POST", "/west/v1/statement", json!({"data": []}))
+            .with_header("X-Trino-Clear-Session", "query_max_run_time"),
+        MockResponse::json("POST", "/east/v1/statement", json!({"data": []})),
+        MockResponse::json("POST", "/east/v1/statement", json!({"data": []})),
+    ]);
+    let host = format!("http://{}", server.address);
+    for (index, (path, session, query)) in [
+        ("/east/", "path-a", "SET SESSION query_max_run_time = '10m'"),
+        ("/west/", "path-a", "RESET SESSION query_max_run_time"),
+        ("/east/./", "path-a", "SHOW SESSION"),
+        ("/east/", "path-b", "SHOW SESSION"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let params = session_query_params(&format!("{host}{path}"), session, query);
+        query_handler::execute_query(json!(index), &params);
+    }
+    let requests = server.finish();
+    assert!(!requests[1]
+        .to_ascii_lowercase()
+        .contains("x-trino-session:"));
+    assert!(requests[2]
+        .to_ascii_lowercase()
+        .contains("x-trino-session: query_max_run_time=10m"));
+    assert!(!requests[3]
+        .to_ascii_lowercase()
+        .contains("x-trino-session:"));
+}
+
+#[test]
 fn failed_trino_responses_do_not_change_retained_session_properties() {
     let server = MockServer::start(vec![
         MockResponse::json(
