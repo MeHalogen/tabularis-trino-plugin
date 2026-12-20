@@ -149,7 +149,7 @@ fn non_string_methods_are_not_notifications() {
     assert_eq!(replies.len(), methods.len() + 1, "replies: {replies:?}");
     for reply in &replies[..methods.len()] {
         assert_eq!(reply.get("id"), Some(&Value::Null));
-        assert!(reply["error"].is_object());
+        assert_eq!(reply["error"]["code"], json!(-32600), "reply: {reply}");
     }
     assert_eq!(replies[methods.len()]["id"], json!(42));
 }
@@ -286,4 +286,23 @@ fn a_saturated_metadata_queue_answers_requests_and_stays_silent_for_notification
     );
     assert_eq!(replies[0]["id"], json!(64));
     assert_eq!(replies[0]["error"]["code"], json!(-32603));
+}
+
+#[test]
+fn invalid_request_envelopes_return_invalid_request() {
+    let mut run = Run::spawn();
+    run.send(json!({"jsonrpc": "2.0", "id": 1, "method": 42}));
+    run.send(json!({"jsonrpc": "2.0", "id": 2}));
+    run.send(json!({"jsonrpc": "1.0", "id": 3, "method": "ping"}));
+    run.send(json!({"id": 4, "method": "ping"}));
+    run.send(json!({"jsonrpc": "2.0", "id": 5, "method": "not_supported"}));
+    run.send_raw("{not json");
+
+    let replies = run.finish();
+    assert_eq!(replies.len(), 6, "replies: {replies:?}");
+    for reply in &replies[..4] {
+        assert_eq!(reply["error"]["code"], json!(-32600), "reply: {reply}");
+    }
+    assert_eq!(replies[4]["error"]["code"], json!(-32601));
+    assert_eq!(replies[5]["error"]["code"], json!(-32700));
 }
