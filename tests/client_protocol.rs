@@ -292,7 +292,9 @@ fn query_values_preserve_decimals_in_row_fields_with_spacing_and_quoted_names() 
             {"name":"escaped","type":"row(\"a\"\"b\" decimal(20, 9))"},
             {"name":"array","type":"array(row(decimal(20, 9)))"},
             {"name":"map","type":"map(varchar,row(decimal(20, 9)))"},
-            {"name":"mixed","type":"row(decimal(20, 9), varchar)"}
+            {"name":"mixed","type":"row(decimal(20, 9), varchar)"},
+            {"name":"case_sensitive","type":"ROW(\"A\"\"B\" DECIMAL(20, 9))"},
+            {"name":"nested_paren_name","type":"row(row(\")\" decimal(20, 9)))"}
         ],
         "data": [[
             [1234567890.123456789],
@@ -302,7 +304,9 @@ fn query_values_preserve_decimals_in_row_fields_with_spacing_and_quoted_names() 
             {"a\"b":1234567890.123456789},
             [[1234567890.123456789]],
             {"sample":[1234567890.123456789]},
-            [-1234567890.123456789, null]
+            [-1234567890.123456789, null],
+            {"A\"B":1234567890.123456789},
+            [[1234567890.123456789]]
         ]]
     }"#;
     let server = MockServer::start(vec![MockResponse::raw(
@@ -327,7 +331,9 @@ fn query_values_preserve_decimals_in_row_fields_with_spacing_and_quoted_names() 
             {"a\"b": "1234567890.123456789"},
             [["1234567890.123456789"]],
             {"sample": ["1234567890.123456789"]},
-            ["-1234567890.123456789", null]
+            ["-1234567890.123456789", null],
+            {"A\"B": "1234567890.123456789"},
+            [["1234567890.123456789"]]
         ])]
     );
     server.finish();
