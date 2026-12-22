@@ -638,7 +638,7 @@ impl Client {
     /// properties survive the short-lived client created for each RPC.
     pub fn set_session_id(&mut self, session_id: &str) -> Result<(), PluginError> {
         let key = SessionKey {
-            endpoint: self.endpoint.origin().ascii_serialization(),
+            endpoint: self.endpoint.as_str().to_owned(),
             user: self.user.clone().unwrap_or_default(),
             session_id: session_id.to_string(),
         };
