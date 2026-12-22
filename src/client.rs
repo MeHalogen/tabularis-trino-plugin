@@ -1507,7 +1507,8 @@ fn preserve_exact_values(result: &mut QueryResult) {
 }
 
 fn preserve_value(value: &mut Value, type_name: &str) {
-    let normalized = type_name.trim().to_ascii_lowercase();
+    let type_name = type_name.trim();
+    let normalized = type_name.to_ascii_lowercase();
     if normalized.starts_with("decimal(") {
         if let Value::Number(number) = value {
             *value = Value::String(number.to_string());
@@ -1515,7 +1516,7 @@ fn preserve_value(value: &mut Value, type_name: &str) {
         return;
     }
 
-    if let Some(arguments) = type_arguments(&normalized, "array") {
+    if let Some(arguments) = type_arguments(type_name, "array") {
         if let (Some(element_type), Some(values)) = (arguments.first(), value.as_array_mut()) {
             for element in values {
                 preserve_value(element, element_type);
@@ -1524,7 +1525,7 @@ fn preserve_value(value: &mut Value, type_name: &str) {
         }
     }
 
-    if let Some(arguments) = type_arguments(&normalized, "map") {
+    if let Some(arguments) = type_arguments(type_name, "map") {
         if arguments.len() == 2 {
             match value {
                 Value::Object(entries) => {
@@ -1549,7 +1550,7 @@ fn preserve_value(value: &mut Value, type_name: &str) {
         }
     }
 
-    if let Some(fields) = type_arguments(&normalized, "row") {
+    if let Some(fields) = type_arguments(type_name, "row") {
         if let Some(values) = value.as_array_mut() {
             for (item, field) in values.iter_mut().zip(fields) {
                 preserve_value(item, row_field_type(field));
@@ -1561,7 +1562,7 @@ fn preserve_value(value: &mut Value, type_name: &str) {
                 .iter()
                 .map(|field| (row_field_name(field), row_field_type(field)))
             {
-                if let Some(item) = name.and_then(|name| values.get_mut(name)) {
+                if let Some(item) = name.and_then(|name| values.get_mut(&name)) {
                     preserve_value(item, field_type);
                 }
             }
@@ -1577,7 +1578,11 @@ fn preserve_value(value: &mut Value, type_name: &str) {
 }
 
 fn type_arguments<'a>(type_name: &'a str, base: &str) -> Option<Vec<&'a str>> {
-    let rest = type_name.strip_prefix(base)?.trim_start();
+    let prefix = type_name.get(..base.len())?;
+    if !prefix.eq_ignore_ascii_case(base) {
+        return None;
+    }
+    let rest = type_name[base.len()..].trim_start();
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
     let mut arguments = Vec::new();
     let mut depth = 0usize;
@@ -1599,27 +1604,66 @@ fn type_arguments<'a>(type_name: &'a str, base: &str) -> Option<Vec<&'a str>> {
     Some(arguments)
 }
 
-fn row_field_name(field: &str) -> Option<&str> {
+fn row_field_name(field: &str) -> Option<String> {
     let field = field.trim_start();
-    if let Some(quoted) = field.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        return Some(&quoted[..end]);
+    if field.starts_with('"') {
+        return quoted_row_field(field).map(|(name, _)| name);
     }
-    let end = field.find(char::is_whitespace)?;
-    Some(&field[..end])
+    let end = top_level_whitespace(field)?;
+    Some(field[..end].to_string())
 }
 
 fn row_field_type(field: &str) -> &str {
     let field = field.trim_start();
-    if let Some(quoted) = field.strip_prefix('"') {
-        if let Some(end) = quoted.find('"') {
-            return quoted[end + 1..].trim_start();
-        }
+    if field.starts_with('"') {
+        return quoted_row_field(field).map_or(field, |(_, field_type)| field_type);
     }
-    if let Some(end) = field.find(char::is_whitespace) {
+    if let Some(end) = top_level_whitespace(field) {
         return field[end..].trim_start();
     }
     field
+}
+
+fn top_level_whitespace(value: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut characters = value.char_indices().peekable();
+    while let Some((position, character)) = characters.next() {
+        match character {
+            '"' if in_quotes && characters.peek().is_some_and(|(_, next)| *next == '"') => {
+                characters.next();
+            }
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => depth = depth.saturating_sub(1),
+            character if !in_quotes && character.is_whitespace() && depth == 0 => {
+                return Some(position);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn quoted_row_field(field: &str) -> Option<(String, &str)> {
+    let bytes = field.as_bytes();
+    let mut name = String::new();
+    let mut start = 1;
+    let mut position = 1;
+    while position < bytes.len() {
+        if bytes[position] == b'"' {
+            name.push_str(&field[start..position]);
+            if bytes.get(position + 1) == Some(&b'"') {
+                name.push('"');
+                position += 2;
+                start = position;
+                continue;
+            }
+            return Some((name, field[position + 1..].trim_start()));
+        }
+        position += 1;
+    }
+    None
 }
 
 fn preserve_unsafe_integers(value: &mut Value) {
