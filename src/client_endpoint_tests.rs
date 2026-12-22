@@ -46,3 +46,53 @@ fn resolves_coordinator_port_with_url_port_taking_precedence() {
         );
     }
 }
+
+#[test]
+fn keeps_a_path_prefix_as_a_directory_with_or_without_a_trailing_slash() {
+    for (host, port, expected) in [
+        ("http://localhost:8080", None, "http://localhost:8080/"),
+        ("http://localhost:8080/", None, "http://localhost:8080/"),
+        (
+            "http://localhost:8080/trino",
+            None,
+            "http://localhost:8080/trino/",
+        ),
+        (
+            "http://localhost:8080/trino/",
+            None,
+            "http://localhost:8080/trino/",
+        ),
+        ("https://localhost/a/b", None, "https://localhost/a/b/"),
+        (
+            "https://localhost/trino",
+            Some(8443),
+            "https://localhost:8443/trino/",
+        ),
+        (
+            "https://localhost:9443/trino",
+            Some(8443),
+            "https://localhost:9443/trino/",
+        ),
+    ] {
+        assert_eq!(
+            coordinator_url(host, port, false).unwrap().as_str(),
+            expected,
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn appends_the_statement_endpoint_to_the_path_prefix() {
+    for host in [
+        "http://localhost:8080/trino",
+        "http://localhost:8080/trino/",
+    ] {
+        let endpoint = coordinator_url(host, None, false).unwrap();
+        assert_eq!(
+            endpoint.join("v1/statement").unwrap().path(),
+            "/trino/v1/statement",
+            "{host}"
+        );
+    }
+}

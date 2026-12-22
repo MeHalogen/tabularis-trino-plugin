@@ -115,7 +115,7 @@ The connection screenshot uses a local test account; the password is masked.
 
 | Tabularis field | Description |
 | --- | --- |
-| Host | Trino coordinator hostname or URL. Use an `https://` URL for HTTPS. Append [connection options](#connection-options) as a query string. |
+| Host | Trino coordinator hostname or URL. Use an `https://` URL for HTTPS. A path in the URL, such as `https://gateway.example.com/trino`, is kept as the prefix of the coordinator endpoints, with or without a trailing slash. Append [connection options](#connection-options) as a query string. |
 | Port | Coordinator port. A port written in the Host URL takes precedence; otherwise the plugin uses this field. For a bare hostname the default is `8080`; a URL with neither port specified uses its scheme default (`80` or `443`). Set `5432` for the local fixture, or the configured HTTPS port (often `443` or `8443`) for a TLS deployment. |
 | Database name | Default Trino catalog. Enable multiple database browsing to browse additional catalogs. |
 | Username | Trino user; defaults to `tabularis` when blank. With token or external authentication, leave it blank to use the user from the token. |
